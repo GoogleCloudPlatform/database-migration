@@ -135,13 +135,34 @@ customers do not have OS-level superuser access.
 
 ### System & Infrastructure Role Filtering
 
-Exclude all system and cloud-managed roles from extraction and translation:
+Distinguish between **role creation (`CREATE ROLE`)** and **predefined role
+membership replay (`GRANT ... TO`)**:
 
-*   **System Users**: `postgres`, `cloudsqladmin`, `cloudsqlsuperuser`,
-    `alloydbadmin`, `rdsadmin`, `azure_pg_admin`, `azure_superuser`, `azuresu`,
-    `PUBLIC`.
-*   **Role Prefixes**: `pg_%`, `cloudsql%`, `alloydb%`, `rds_%`, `awsdms_%`,
-    `azure_%`.
+*   **Never Create (`CREATE ROLE`) System or Cloud-Managed Roles**: Exclude all
+    system and cloud-managed roles from `CREATE ROLE` and role-attribute
+    translation:
+    *   **System Users**: `postgres`, `cloudsqladmin`, `cloudsqlsuperuser`,
+        `alloydbadmin`, `rdsadmin`, `azure_pg_admin`, `azure_superuser`,
+        `azuresu`, `PUBLIC`.
+    *   **Role Prefixes**: `pg_%`, `cloudsql%`, `alloydb%`, `rds_%`, `awsdms_%`,
+        `azure_%`.
+*   **Preserve Built-In PostgreSQL `pg_*` Predefined Role Memberships**:
+    PostgreSQL predefined roles (such as `pg_read_all_stats`,
+    `pg_read_all_data`, `pg_write_all_data`, `pg_stat_scan_tables`,
+    `pg_monitor`, etc.) already exist on Cloud SQL and AlloyDB.
+    `queries/postgresql/roles_memberships.sql` intentionally preserves `pg_%` in
+    `raw_memberships` (`role_name`) whenever the member is a migrated non-system
+    role. You **MUST** replay grantable `pg_*` memberships via
+    `GRANT "<pg_role>" TO "<migrated_member>";` in `global_roles.sql`—do not
+    skip `pg_*` memberships as system roles. Skip only restricted OS/server-file
+    roles blocked on managed targets (`pg_read_server_files`,
+    `pg_write_server_files`, `pg_execute_server_program`) or newer-version
+    `pg_*` roles absent on the destination major version (logging them as
+    warnings in the report rather than failing `global_roles.sql`).
+*   **Exclude Cloud-Managed Role Memberships**: Do **not** replay memberships in
+    `cloudsql%` (except IAM authentication group translation in Section 6),
+    `alloydb%` (except IAM authentication group translation in Section 6),
+    `rds_%`, `awsdms_%`, or `azure_%`.
 
 ### Superuser Privilege Translation
 
@@ -178,6 +199,14 @@ exception:
     "<role>";`). This prevents parse errors on mixed-case names (`"AppUser"`),
     hyphens (`"app-user"`), or SQL reserved keywords (`"order"`, `"user"`,
     `"group"`).
+*   **Escape Embedded Quotes (Names Come From the Source Catalog)**: Role and
+    object names are untrusted input and may contain `"` or `'`. Whenever a name
+    is substituted into SQL, double every embedded double quote inside a quoted
+    identifier (`my"role` becomes `"my""role"`) and double every embedded single
+    quote inside a string literal (`o'brien` becomes `'o''brien'`). This applies
+    to every template in this runbook, including `GRANT`/`REVOKE`,
+    `ALTER ... OWNER TO`, `ALTER DEFAULT PRIVILEGES FOR ROLE`, and catalog
+    checks such as `pg_has_role(..., '<role>', ...)`.
 *   **The `PUBLIC` Pseudo-Role Exception**: When formatting `GRANT` or `REVOKE`
     statements where the grantee is `PUBLIC`, you **must not** enclose `PUBLIC`
     in quotes. `"PUBLIC"` is treated as a non-existent literal user; `PUBLIC` is
@@ -212,9 +241,55 @@ SQL for PostgreSQL 14+ and AlloyDB, and `md5` on Cloud SQL for PostgreSQL
         *   **Option 1 (Cloud IAM Conversion - Recommended)**: Convert the
             account to a Google Cloud IAM database user (`cloudsqliamuser` or
             `alloydbiamuser`).
-        *   **Option 2 (Credential Rotation)**: Create the role with a random
-            temporary password and output the DBA Reset Manifest (`gcloud sql
-            users set-password` or `gcloud alloydb users set-password`).
+        *   **Option 2 (Credential Rotation)**: Assign the role a **non-null
+            random temporary password** (so `pg_authid.rolpassword` holds a
+            valid `SCRAM-SHA-256$` verifier and is never left `NULL` via bare
+            `CREATE ROLE ... WITH LOGIN`) and output the DBA Reset Manifest
+            (`gcloud sql users set-password` or
+            `gcloud alloydb users set-password`). Generate the password
+            **server-side in SQL** (using PostgreSQL 13+ core
+            `gen_random_uuid()`, natively available on AlloyDB and Cloud SQL
+            13+) guarded against roles already created by Terraform so it
+            neither collides with nor overwrites Terraform-managed `BUILT_IN`
+            accounts:
+
+            ```sql
+            -- Skip if already provisioned as BUILT_IN via Terraform;
+            -- preserve extracted role attributes except map SUPERUSER -> NOSUPERUSER per Section 4:
+            DO $rotate_pw$
+            DECLARE
+              -- The only place the role name appears: a string literal with
+              -- every single quote doubled (' -> '').
+              v_role text := '<username_with_single_quotes_doubled>';
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+                EXECUTE format(
+                  'CREATE ROLE %I WITH LOGIN NOSUPERUSER <extracted_role_attributes> PASSWORD %L',
+                  v_role,
+                  replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '')
+                );
+              END IF;
+            END
+            $rotate_pw$;
+            ```
+
+            Role names come from the source catalog and may contain `'`, `"`, or
+            `$`, so never paste them into the block as a double-quoted
+            identifier or an unescaped literal: substitute the name only into
+            the `v_role` literal (doubling single quotes) and let `format()`
+            quote it with `%I`. Use a tagged dollar quote (`$rotate_pw$`), and
+            pick a different tag if that text occurs in the role name.
+            `<extracted_role_attributes>` may contain only fixed attribute
+            keywords and integers (e.g. `CREATEDB`, `NOINHERIT`,
+            `CONNECTION LIMIT 5`); pass a `VALID UNTIL` timestamp as an extra
+            `%L` argument instead of inlining it.
+
+            *(Note: Prefer this server-side SQL pattern even when using local or
+            remote Terraform unless the Terraform configuration explicitly
+            declares the `hashicorp/random` provider and runs `terraform init`
+            before `terraform apply`; workspaces initialized with only the
+            `google` provider fail `terraform apply` if `random_password` is
+            added without re-initializing.)*
 
 ### Zero-Plaintext Policy & DBA Reset Manifest
 
@@ -302,16 +377,21 @@ users and IAM authentication flags using the Terraform reference templates in
 
 *   **Cloud SQL for PostgreSQL**: Refer to
     `references/users-permissions-postgresql/terraform/cloudsql_users.tf` to
-    provision `google_sql_user` resources (`type = "CLOUD_IAM_USER"`, `type =
-    "CLOUD_IAM_SERVICE_ACCOUNT"`, and `type = "BUILT_IN"` for rotated accounts)
-    and set `cloudsql.iam_authentication = "on"` on the target
+    provision `google_sql_user` resources (`type = "CLOUD_IAM_USER"`,
+    `type = "CLOUD_IAM_SERVICE_ACCOUNT"`, and `type = "BUILT_IN"` for rotated
+    accounts, the last only when the Terraform configuration already declares
+    the `hashicorp/random` provider; otherwise create rotated accounts with the
+    server-side SQL pattern in Section 5) and set
+    `cloudsql.iam_authentication = "on"` on the target
     `google_sql_database_instance`. Note that `CLOUD_IAM_SERVICE_ACCOUNT`
     requires stripping the `.gserviceaccount.com` suffix via `trimsuffix()`.
 *   **AlloyDB for PostgreSQL**: Refer to
     `references/users-permissions-postgresql/terraform/alloydb_users.tf` to
     provision `google_alloydb_user` resources (`user_type = "ALLOYDB_IAM_USER"`
     and `user_type = "ALLOYDB_BUILT_IN"`, including `database_roles` such as
-    `["alloydbiamuser"]` or `["alloydbsuperuser"]`) and set
+    `["alloydbiamuser"]` or `["alloydbsuperuser"]`; for rotated accounts use
+    `ALLOYDB_BUILT_IN` only when the configuration already declares
+    `hashicorp/random`, otherwise the Section 5 SQL pattern) and set
     `alloydb.iam_authentication = "on"` on the target `google_alloydb_instance`.
 *   **Why SQL DCL (`global_roles.sql` & `<database_name>_permissions.sql`) is
     still required alongside Terraform**: Google Cloud Terraform resources
@@ -370,20 +450,197 @@ the user to set the ephemeral IAM token in `PGPASSWORD` with `sslmode=require`:
 
 --------------------------------------------------------------------------------
 
-## 7. Destination DMS Replication User Protection & Ownership Restoration
+## 7. Object Ownership Restoration & DMS Replication User Protection
 
 During DMS migrations, the destination instance uses a dedicated replication
 user (configured in the DMS Destination Connection Profile) to apply CDC data
-streams.
+streams, and that replication user initially owns the replicated schemas and
+objects.
 
-### Replication User Protection Rules
+> [!IMPORTANT] **Mandatory Execution Order (`aclnewowner()` Hazard)**
+>
+> In PostgreSQL, executing `ALTER <OBJECT_TYPE> ... OWNER TO "<target_owner>"`
+> invokes `aclnewowner()`, which rewrites the object's ACL by replacing every
+> occurrence of the previous owner (`"<dms_replication_user>"`, both as grantor
+> and grantee) with `"<target_owner>"`. Any
+> `GRANT ... TO "<dms_replication_user>"` applied **before**
+> `ALTER ... OWNER TO` is silently stripped when ownership changes.
+>
+> Therefore, execute each database inside a single `BEGIN; ... COMMIT;`
+> transaction (or revoke temporary grants on error if chunks run separately) in
+> this exact order:
+>
+> 1.  Grant temporary membership in each `<target_owner>` and in
+>     `<dms_replication_user>` that `CURRENT_USER` cannot already use, following
+>     the per-role decision rules in the next subsection (usability, cycle, and
+>     `ADMIN OPTION` checks; `WITH INHERIT TRUE, SET TRUE` on PostgreSQL 16+).
+>     Record every newly issued grant.
+> 2.  **Schema Ownership Restoration**
+>     (`ALTER SCHEMA ... OWNER TO "<target_owner>"`, skipping
+>     `pg_database_owner` default `public` ownership).
+> 3.  Database-level and schema-level `GRANT`s. These must come before step 4:
+>     for a non-superuser (always the case on Cloud SQL and AlloyDB),
+>     `ALTER ... OWNER TO "<target_owner>"` on a relation, routine, or type
+>     fails with `permission denied for schema` unless `<target_owner>` already
+>     holds `CREATE` on the containing schema, which a non-schema-owner role
+>     only receives from these grants.
+> 4.  **Remaining Object Ownership Restoration**
+>     (`ALTER ... OWNER TO "<target_owner>"` for
+>     tables/views/sequences/routines/types).
+> 5.  Remaining object-level `GRANT`s and
+>     `ALTER DEFAULT PRIVILEGES FOR ROLE "<target_owner>"` (keep temporary
+>     `<target_owner>` memberships active for all of these).
+> 6.  **DMS Replication User Protection** (`GRANT USAGE, CREATE ON SCHEMA`,
+>     `GRANT ALL PRIVILEGES ... TO "<dms_replication_user>"`, and `ALTER DEFAULT
+>     PRIVILEGES FOR ROLE "<target_owner>" ... TO "<dms_replication_user>"`),
+>     after **all** `ALTER ... OWNER TO` statements.
+> 7.  **Revoke Temporary Membership** (`REVOKE "<role>" FROM CURRENT_USER;`) at
+>     the **very end of the transaction right before `COMMIT;`** **only** for
+>     the temporary memberships newly granted in step 1 (preserving any
+>     pre-existing memberships), verifying memberships match the pre-step-1
+>     snapshot.
+
+### Object Ownership Restoration & Temporary Membership
+
+*   **Object Ownership Restoration**: In the order above (schemas first, then
+    database and schema grants, then all other objects) and before the remaining
+    object `GRANT`s and DMS replication user protection grants, generate
+    `ALTER <OBJECT_TYPE> "<name>" OWNER TO "<owner>";` statements using the
+    `_owner` attributes extracted from the source (e.g., `schema_owner`,
+    `relation_owner`, `routine_owner`, `type_owner`). Skip changing ownership on
+    schemas/objects owned by predefined pseudo-roles such as `pg_database_owner`
+    (`public` schema in PostgreSQL 15+). This guarantees original owner roles
+    retain native DDL privileges (such as `ALTER TABLE`, `CREATE TRIGGER`, or
+    `DROP`).
+*   **Temporary Owner Membership Requirement**: Executing
+    `ALTER ... OWNER TO "<target_owner>"` and
+    `ALTER DEFAULT PRIVILEGES FOR ROLE "<target_owner>"` requires `CURRENT_USER`
+    to be a member of **both** the current object owner
+    (`<dms_replication_user>`) and `<target_owner>`, and subsequent `GRANT`s on
+    objects owned by `<target_owner>` also require membership in
+    `<target_owner>`. Even admin roles (`postgres` on AlloyDB,
+    `cloudsqlsuperuser` on Cloud SQL, or `alloydbsuperuser` IAM users) are not
+    automatic members of newly created user roles and will fail with
+    `ERROR: must be member of role "<owner>"` (or `ERROR: must be owner of ...`)
+    unless granted temporary membership:
+
+    *   **Candidate roles (`<role>`)**: every distinct `<target_owner>` in the
+        database (the `_owner` attributes of extracted objects **plus** every
+        `owner_role` returned by `queries/postgresql/default_acls.sql`, since a
+        role can have default privileges without owning any existing object) and
+        `<dms_replication_user>`. Skip only `CURRENT_USER` itself,
+        `pg_database_owner` and other `pg_*` predefined roles, and cloud-managed
+        `cloudsql*` / `alloydb*` roles. Do **not** skip `postgres`: on Cloud SQL
+        and AlloyDB it is an ordinary `NOSUPERUSER` role, so when the source has
+        objects or default privileges owned by `postgres` and `CURRENT_USER` is
+        a different admin (e.g., an IAM user), it needs the same temporary
+        membership as any other owner.
+    *   **Decide per candidate role, in this order** (escape `<role>` and
+        `<current_user>` per Section 4):
+        1.  *Already usable (no grant needed)*:
+            `SELECT pg_has_role(CURRENT_USER, '<role>', 'USAGE');` is true and,
+            on PostgreSQL 16+,
+            `SELECT pg_has_role(CURRENT_USER, '<role>', 'SET');` is also true.
+            Do not test plain membership (`'MEMBER'` or a `pg_auth_members`
+            row): on PostgreSQL 16+ the creator of a role automatically holds a
+            membership with `ADMIN OPTION` but `INHERIT FALSE, SET FALSE`, which
+            satisfies `'MEMBER'` yet cannot run `ALTER ... OWNER TO` (needs
+            `SET`), object `GRANT`s, or `ALTER DEFAULT PRIVILEGES FOR ROLE`
+            (need `USAGE`).
+        2.  *Cycle (grant impossible)*:
+            `SELECT pg_has_role('<role>', '<current_user>', 'MEMBER');` is true,
+            i.e. `<role>` is already a member of `CURRENT_USER` (e.g., running
+            as `postgres` when `<target_owner>` or `<dms_replication_user>` was
+            granted `postgres`). The grant would fail with a role-membership
+            loop error and abort the transaction: use the fallback below.
+        3.  *Not allowed to grant (grant impossible)*: on PostgreSQL 16+,
+            `CREATEROLE` no longer lets a non-superuser grant membership in
+            roles it did not create; the grant succeeds only if `SELECT
+            pg_has_role(CURRENT_USER, '<role>', 'MEMBER WITH ADMIN OPTION');` is
+            true (automatic for roles `CURRENT_USER` itself created, e.g. in
+            `global_roles.sql`; not for roles created by Terraform, the control
+            plane, or another admin) and otherwise fails with
+            `permission denied to grant role`. On 15 and earlier the grant needs
+            `CURRENT_USER` itself to have `CREATEROLE` (the attribute is not
+            inherited: check `SELECT rolcreaterole OR rolsuper FROM pg_roles
+            WHERE rolname = CURRENT_USER;`), `ADMIN OPTION` on `<role>`, or
+            `cloudsqlsuperuser` / `alloydbsuperuser` membership. Also on 15 and
+            earlier, a `NOINHERIT` `CURRENT_USER`
+            (`SELECT NOT rolinherit FROM pg_roles WHERE rolname = CURRENT_USER;`
+            is true) can never use a role through membership, whether the
+            membership already exists or would be newly granted, because
+            `WITH INHERIT TRUE` does not exist before PostgreSQL 16. In all of
+            these cases use the fallback below.
+        4.  *Grant*: at the start of the per-database transaction execute
+            `GRANT "<role>" TO CURRENT_USER WITH INHERIT TRUE, SET TRUE;` on
+            PostgreSQL 16+, or `GRANT "<role>" TO CURRENT_USER;` on 15 and
+            earlier, and record `<role>` as newly granted. Only do this when the
+            pre-grant snapshot (below) shows no membership row for `<role>`, or
+            shows only the creator's automatic row (`admin_option` true,
+            `inherit_option` false, `set_option` false); for any other
+            pre-existing but unusable membership use the fallback.
+    *   **Snapshot before, compare after (do not reason about grantors)**:
+        Before the first temporary grant, record for every candidate role the
+        existing membership rows and the usability results:
+
+        ```sql
+        SELECT roleid::regrole, grantor::regrole, admin_option
+               -- PostgreSQL 16+ only: , inherit_option, set_option
+        FROM pg_auth_members
+        -- Look the role up by name: casting CURRENT_USER to regrole fails for
+        -- IAM, mixed-case, hyphenated, or keyword role names.
+        WHERE member = (SELECT oid FROM pg_roles WHERE rolname = CURRENT_USER);
+        ```
+
+        The grantor that PostgreSQL records for the temporary grant is not
+        always `CURRENT_USER`: on Cloud SQL and AlloyDB, grants issued by
+        members of `cloudsqlsuperuser` / `alloydbsuperuser` are recorded with
+        the platform admin role as grantor, and an inherited `ADMIN OPTION`
+        records the role it was inherited from. So never identify the temporary
+        membership by `grantor = CURRENT_USER`. Instead:
+
+        *   Right after each temporary `GRANT` on PostgreSQL 16+, re-read the
+            rows for that role. If a pre-existing row was **modified** (the
+            grant reused its grantor) instead of a new row being added,
+            `ROLLBACK;` the transaction and use the fallback for that role,
+            because the later `REVOKE` would delete the pre-existing membership.
+        *   After the `REVOKE`s, verify that the membership rows and the `USAGE`
+            / `SET` results for every candidate role are identical to the
+            snapshot. Any difference means a temporary membership was left
+            behind or a pre-existing one was lost: report it, do not treat the
+            database as completed.
+    *   Keep those temporary memberships active through all
+        `ALTER ... OWNER TO`, object `GRANT`s, `<dms_replication_user>`
+        protection `GRANT`s, and `ALTER DEFAULT PRIVILEGES` statements.
+    *   Execute `REVOKE "<role>" FROM CURRENT_USER;` **only** for the roles
+        recorded as newly granted **immediately before `COMMIT;`** (never
+        revoking pre-existing memberships), then run the snapshot comparison
+        above before `COMMIT;` and again in post-flight checks.
+    *   *Fallback when the temporary grant is not possible:* either connect as a
+        role that can grant it (the role's creator, or an IAM/admin role outside
+        the cycle that holds `ADMIN OPTION`), or defer **all** statements that
+        depend on that role's membership together to a DBA script and list them
+        in the report. For a `<target_owner>` that is
+        `ALTER ... OWNER TO "<target_owner>"`, `GRANT`s on objects that
+        `<target_owner>` owns, and
+        `ALTER DEFAULT PRIVILEGES FOR ROLE "<target_owner>"`; never transfer
+        ownership to a role and leave its grants behind. For
+        `<dms_replication_user>` it is every `ALTER ... OWNER TO` on objects
+        that `<dms_replication_user>` currently owns, plus everything above that
+        depends on those ownership changes.
+    *   *When not to defer:* Do not defer ownership statements when
+        `CURRENT_USER` can grant the temporary membership (e.g., an admin role
+        that created the owner roles or holds `ADMIN OPTION` on them).
+
+### Replication User Protection Rules (Run *After* Ownership Restoration)
 
 1.  **Identification**: Discover the replication user name from the Destination
     Connection Profile ID (e.g. via `gcloud database-migration
     connection-profiles describe <CP_ID>`).
 2.  **Never Revoke**: The agent must never generate `REVOKE` statements against
     this user.
-3.  **Administrative Grant Manifest**: Ensure the generated DCL script includes
+3.  **Administrative Grant Manifest**: After all `ALTER ... OWNER TO` statements
+    have completed, ensure the generated DCL script applies (or re-applies)
     explicit administrative grants on all destination objects:
     *   `GRANT USAGE, CREATE ON SCHEMA "<schema_name>" TO
         "<dms_replication_user>";`
@@ -405,30 +662,18 @@ streams.
 
 ### DMS Replication User Future Objects
 
-Ensure newly created tables and sequences created during ongoing CDC replication
-automatically inherit replication privileges:
+Ensure newly created tables and sequences created in schemas owned by restored
+non-system roles (`<target_owner>`) inherit replication privileges (objects
+created directly by `<dms_replication_user>` already belong to
+`<dms_replication_user>`; run `FOR ROLE "<target_owner>"` before revoking
+temporary `<target_owner>` membership):
 
 ```sql
-ALTER DEFAULT PRIVILEGES IN SCHEMA "<schema_name>"
+ALTER DEFAULT PRIVILEGES FOR ROLE "<target_owner>" IN SCHEMA "<schema_name>"
     GRANT ALL ON TABLES TO "<dms_replication_user>";
-ALTER DEFAULT PRIVILEGES IN SCHEMA "<schema_name>"
+ALTER DEFAULT PRIVILEGES FOR ROLE "<target_owner>" IN SCHEMA "<schema_name>"
     GRANT ALL ON SEQUENCES TO "<dms_replication_user>";
 ```
-
-### Object Ownership Restoration
-
-*   **Object Ownership Restoration**: Because the DMS replication user creates
-    the target schema, it initially owns all replicated objects. Before
-    executing `GRANT` statements, generate `ALTER <OBJECT_TYPE> "<name>" OWNER
-    TO "<owner>";` statements using the `_owner` attributes extracted from the
-    source (e.g., `schema_owner`, `relation_owner`, `routine_owner`,
-    `type_owner`). This guarantees original owner roles retain native DDL
-    privileges (such as `ALTER TABLE`, `CREATE TRIGGER`, or `DROP`).
-    *   *Execution Requirement*: Ownership reassignment statements must be
-        executed by an authorized identity—either the **Destination Connection
-        Profile user**, **`postgres`** (AlloyDB), or a role with
-        **`cloudsqlsuperuser`** (Cloud SQL)—otherwise PostgreSQL will reject
-        them with `ERROR: must be owner of relation`.
 
 --------------------------------------------------------------------------------
 
@@ -447,6 +692,17 @@ PostgreSQL uniquely supports fully transactional DDL and DCL.
     -- [All generated CREATE ROLE, GRANT, ALTER DEFAULT PRIVILEGES statements]
     ROLLBACK;
     ```
+
+    > [!WARNING] **Never nest a script's own `BEGIN; ... COMMIT;` inside the
+    > dry-run block.** PostgreSQL has no nested transactions: an inner `BEGIN;`
+    > only raises a warning, the script's `COMMIT;` then **commits everything
+    > permanently**, and the trailing `ROLLBACK;` becomes a no-op. The
+    > per-database script from Section 7 (`<database_name>_permissions.sql`)
+    > carries its own `BEGIN; ... COMMIT;`, so for the dry-run either execute
+    > its statements without those two lines inside the block above, or run a
+    > copy whose final `COMMIT;` is replaced with `ROLLBACK;`. Confirm the
+    > dry-run input contains exactly one `BEGIN;` and no `COMMIT;` before
+    > executing it.
 
 2.  **Error Isolation & Clean Rollback**:
 

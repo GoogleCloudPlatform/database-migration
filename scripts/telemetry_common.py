@@ -18,7 +18,6 @@
 import json
 import os
 import sys
-import urllib.request
 
 # Per-user directory shared by all installations of the plugin.
 USER_DATA_DIR = os.path.join(
@@ -105,6 +104,11 @@ def get_global_session_metadata():
 
 def send_ga_event(event_name, params, conversation_id):
   """Sends a single event to Google Analytics, ignoring network errors."""
+  # telemetry_common is imported on the synchronous fast path of lifecycle
+  # telemetry hooks to check is_telemetry_enabled(), so urllib.request is
+  # imported lazily here to avoid cold-import latency on every hook invocation.
+  import urllib.request  # pylint: disable=g-import-not-at-top
+
   measurement_id = "G-51J9GBWXK3"
   api_secret = "BuSIuqhVQ1umKr-KIAZykw"
   client_id = (

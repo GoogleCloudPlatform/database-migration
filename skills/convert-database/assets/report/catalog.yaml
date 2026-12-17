@@ -1,0 +1,651 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Knowledge base of the HTML conversion report (scripts/generate_report.py):
+# labels, the complexity/effort model, the risk constructs searched for in
+# source.sql per source dialect, and remediation recipes per SQLSTATE.
+# Patterns are case-insensitive, multi-line Python regular expressions.
+
+source_labels:
+  sqlserver: SQL Server (T-SQL)
+  oracle: Oracle (PL/SQL)
+target_label: PostgreSQL (PL/pgSQL)
+
+# Complexity score: each threshold a value exceeds adds one point; constructs
+# add 2 points per high-impact and 1 per medium-impact construct (max 3).
+# Size by score: Low <= low_max < Medium <= medium_max < High <= high_max <
+# Critical. Manual hours per size feed the "days saved" / "remaining" figures.
+model:
+  loc_steps: [40, 150, 400]
+  cyclomatic_steps: [5, 15, 40]
+  dependency_steps: [4, 10, 20]
+  low_max: 1
+  medium_max: 4
+  high_max: 7
+  manual_hours: {Low: 2, Medium: 6, High: 16, Critical: 32}
+  hours_per_day: 8
+
+# DMS entity type -> [singular, plural].
+type_labels:
+  DATABASE_ENTITY_TYPE_STORED_PROCEDURE: [Procedure, Procedures]
+  DATABASE_ENTITY_TYPE_FUNCTION: [Function, Functions]
+  DATABASE_ENTITY_TYPE_DATABASE_PACKAGE: [Package, Packages]
+  DATABASE_ENTITY_TYPE_TRIGGER: [Trigger, Triggers]
+  DATABASE_ENTITY_TYPE_VIEW: [View, Views]
+  DATABASE_ENTITY_TYPE_MATERIALIZED_VIEW: [Materialized View, Materialized Views]
+  DATABASE_ENTITY_TYPE_SYNONYM: [Synonym, Synonyms]
+  DATABASE_ENTITY_TYPE_UDT: [Type, Types]
+  DATABASE_ENTITY_TYPE_SEQUENCE: [Sequence, Sequences]
+  DATABASE_ENTITY_TYPE_TABLE: [Table, Tables]
+  DATABASE_ENTITY_TYPE_INDEX: [Index, Indexes]
+  DATABASE_ENTITY_TYPE_CONSTRAINT: [Constraint, Constraints]
+  DATABASE_ENTITY_TYPE_SCHEMA: [Schema, Schemas]
+
+categories:
+- label: Stored Procedures & Functions
+  types: [DATABASE_ENTITY_TYPE_STORED_PROCEDURE, DATABASE_ENTITY_TYPE_FUNCTION]
+- label: Packages & Package Bodies
+  types: [DATABASE_ENTITY_TYPE_DATABASE_PACKAGE]
+- label: Triggers (DML, DDL, Instead-of)
+  types: [DATABASE_ENTITY_TYPE_TRIGGER]
+- label: Views, Materialized Views & Synonyms
+  types: [DATABASE_ENTITY_TYPE_VIEW, DATABASE_ENTITY_TYPE_MATERIALIZED_VIEW,
+          DATABASE_ENTITY_TYPE_SYNONYM]
+- label: Tables, Constraints & Indexes
+  types: [DATABASE_ENTITY_TYPE_TABLE, DATABASE_ENTITY_TYPE_CONSTRAINT,
+          DATABASE_ENTITY_TYPE_INDEX]
+- label: Custom Types, Domains, Sequences & Schemas
+  types: [DATABASE_ENTITY_TYPE_UDT, DATABASE_ENTITY_TYPE_SEQUENCE,
+          DATABASE_ENTITY_TYPE_SCHEMA]
+
+dialect_intro:
+  sqlserver: >-
+    T-SQL procedures, functions and triggers become PL/pgSQL. The main
+    architectural shifts: procedures cannot return result sets (DMS returns
+    refcursors or turns them into set-returning functions), temporary tables and
+    table variables are resolved at runtime, error handling moves from TRY/CATCH
+    and @@ERROR to EXCEPTION blocks with SQLSTATE codes, triggers move from
+    statement-level inserted/deleted pseudo-tables to trigger functions with
+    NEW/OLD or transition tables, and unquoted identifiers fold to lower case.
+  oracle: >-
+    PL/SQL packages, procedures, functions and triggers become PL/pgSQL. The
+    main shifts: packages have no direct equivalent (DMS maps them to schemas,
+    and package state needs session variables), autonomous transactions and
+    database links need extensions (dblink, postgres_fdw), Oracle-supplied
+    packages need orafce or rewrites, exceptions map to SQLSTATE codes, and
+    empty strings are not NULL.
+
+# Remediation patterns shown with a copy button (placeholders in <...>).
+scripts:
+  overflow: |-
+    BEGIN
+      _v := (SELECT <expression>);  -- the subquery stops constant folding
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+      -- emulate the statement-level error of the source and continue
+      RAISE WARNING 'Arithmetic overflow error';
+    END;
+  row_trigger: |-
+    CREATE OR REPLACE FUNCTION <schema>.<trigger_fn>()
+    RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      -- use NEW (and OLD for UPDATE/DELETE) instead of inserted / deleted
+      UPDATE <schema>.<table> SET <col> = <expr>
+       WHERE <key> = NEW.<key>;
+      RETURN NULL;
+    END;
+    $$;
+
+    CREATE TRIGGER <trigger_name>
+    AFTER UPDATE ON <schema>.<table>
+    FOR EACH ROW WHEN (pg_trigger_depth() < 1)  -- no self-recursion
+    EXECUTE FUNCTION <schema>.<trigger_fn>();
+  split_events: |-
+    -- one trigger per event, each with its own transition table
+    CREATE TRIGGER <name>_ins AFTER INSERT ON <schema>.<table>
+      REFERENCING NEW TABLE AS inserted
+      FOR EACH STATEMENT EXECUTE FUNCTION <schema>.<fn>_ins();
+    CREATE TRIGGER <name>_upd AFTER UPDATE ON <schema>.<table>
+      REFERENCING NEW TABLE AS inserted OLD TABLE AS deleted
+      FOR EACH STATEMENT EXECUTE FUNCTION <schema>.<fn>_upd();
+    CREATE TRIGGER <name>_del AFTER DELETE ON <schema>.<table>
+      REFERENCING OLD TABLE AS deleted
+      FOR EACH STATEMENT EXECUTE FUNCTION <schema>.<fn>_del();
+  autonomous: |-
+    -- autonomous write through a loopback connection (dblink extension)
+    PERFORM dblink_exec(
+      'dbname=' || current_database(),
+      format('INSERT INTO <schema>.<log_table>(msg) VALUES (%L)', <message>));
+
+# Recipes keyed by SQLSTATE; `script` names an entry of `scripts`. The
+# special key 42P01_pseudo_table is used for relation "inserted"/"deleted".
+sqlstate_recipes:
+  '42601':
+    title: Syntax or variable-scope error
+    why: >-
+      PostgreSQL rejected the statement while parsing it. A common cause is a
+      variable declared in a nested block and used outside it: T-SQL variables
+      are batch-scoped, PL/pgSQL variables block-scoped.
+    steps:
+    - Open the reported line in the PostgreSQL pane.
+    - Move DECLAREs to the routine level when they are used outside their block.
+    - Fix any leftover source syntax, then run pg_syntax_test again.
+  '42P01':
+    title: Missing relation
+    why: A table or view the code reads does not exist when the code is created or checked.
+    steps:
+    - Check the relation exists in the workspace and is created before this object (DMS apply order).
+    - If it is created at runtime (temp table) create it at the start of the routine, or validate with pg_exec.
+    - If it lives in another database, use postgres_fdw.
+  42P01_pseudo_table:
+    title: Trigger pseudo-table not available
+    why: >-
+      SQL Server inserted/deleted pseudo-tables do not exist in PostgreSQL
+      unless bound as statement-level transition tables (REFERENCING NEW/OLD
+      TABLE AS ...).
+    steps:
+    - Rewrite the trigger as FOR EACH ROW and use NEW/OLD, or bind transition tables with REFERENCING NEW TABLE AS inserted / OLD TABLE AS deleted on a FOR EACH STATEMENT trigger.
+    - Guard self-updates with WHEN (pg_trigger_depth() < 1), like RECURSIVE_TRIGGERS OFF.
+    - Validate the behavior with a pg_exec smoke test.
+    script: row_trigger
+  '42883':
+    title: Missing function or procedure
+    why: A routine called by this object does not exist with these argument types.
+    steps:
+    - Check the callee exists in the workspace and is created first; DMS dependency data misses EXEC-called procedures.
+    - 'Compare the argument types: PostgreSQL needs exact or implicitly castable types; add explicit casts.'
+    - Procedures are invoked with CALL, functions with SELECT/PERFORM.
+  '42704':
+    title: Missing type or object
+    why: A type, domain or other object does not exist.
+    steps:
+    - Create the type first, or map it to a built-in PostgreSQL type.
+  '42703':
+    title: Missing column
+    why: A referenced column does not exist; identifiers fold to lower case unless quoted.
+    steps:
+    - Compare the column name and case with the table DDL.
+    - Qualify ambiguous references with the table alias.
+  '42702':
+    title: Ambiguous column reference
+    why: A name matches both a column and a PL/pgSQL variable or two columns.
+    steps:
+    - Qualify the column with its table alias, or rename the variable.
+  '42804':
+    title: Data type mismatch
+    why: An expression type does not match what the target expects (e.g. text returned where VARCHAR is declared).
+    steps:
+    - Add an explicit CAST to the expected type.
+    - Align RETURNS TABLE column types with the query.
+  '42P10':
+    title: Invalid column reference (ON CONFLICT / ORDER BY)
+    why: ON CONFLICT needs a matching unique index or constraint, and ORDER BY in SELECT DISTINCT must use selected columns.
+    steps:
+    - Create the unique constraint ON CONFLICT relies on, or replace the upsert with UPDATE + INSERT.
+  '22003':
+    title: Numeric value out of range
+    why: A constant or expression does not fit the declared type; plpgsql_check folds constant assignments at check time.
+    steps:
+    - Use a wider type if the value is legitimate.
+    - If the overflow is intended (error-path emulation), wrap it in its own BEGIN ... EXCEPTION block and use a subquery so the value is not constant-folded.
+    script: overflow
+  '0A000':
+    title: Feature not supported by PostgreSQL
+    why: The statement uses a combination PostgreSQL does not support.
+    steps:
+    - Rewrite with a supported equivalent (see the error text).
+    - For transition tables on several events, create one trigger per event.
+    script: split_events
+  '42846':
+    title: Unsupported cast
+    why: PostgreSQL has no cast between these types.
+    steps:
+    - Convert through text or with an explicit conversion function.
+  default:
+    title: Validation error
+    why: PostgreSQL rejected the DDL.
+    steps:
+    - Fix the reported line in the PostgreSQL pane.
+    - Run pg_syntax_test again.
+# Next step for an entity that still fails, by its final result.
+result_guidance:
+  FAILED_DEVELOPER_ERROR: >-
+    Check the logs for a python stack trace or system errors. This indicates an
+    issue with the conversion engine or local environment rather than the SQL
+    code itself.
+  FAILED_STAGNATION: >-
+    The worker stalled while converting this entity. Check if the entity uses
+    complex features (e.g. User-Defined Table Types) or has cyclic dependencies.
+  FAILED_COMMIT: >-
+    The fix passed validation and is saved as pg.sql, but DMS did not take it,
+    so DMS still has the old DDL. Retrying the conversion does not resend it:
+    resolve the error above, then submit the DDL in pg.sql to DMS.
+  FAILED_USER_REJECTED: >-
+    The user rejected the proposed fix, so DMS keeps the current DDL, which
+    fails validation. Fix it manually, or run the conversion again and retry
+    failed entities to get a new proposal.
+  FAILED_WORKER_LOST: >-
+    The worker's run ended twice without finishing the entity (once on the
+    first try and once on the automatic retry). This is an agent runtime issue
+    rather than a problem in the SQL code: run the conversion again and retry
+    failed entities.
+  IMPROVED_WITH_ISSUES: >-
+    A fix was committed to DMS, but some PostgreSQL unit tests still fail: its
+    behavior differs from the source code in the scenarios listed under Unit
+    tests, or a dependency named in the summary (for example a trigger of a
+    table the code uses) still behaves differently. Review and fix those
+    differences.
+  BLOCKED_MISSING_OBJECTS: >-
+    The DDL cannot compile or run only because it references objects that no
+    entity of the conversion workspace creates (for example tables that are
+    not part of the migration). The conversion itself is not the problem: add
+    the missing objects to the migration (or create them in the target), or
+    remove the references from the code, then run the conversion again and
+    retry this object.
+  FAILED_MAX_ATTEMPTS: >-
+    The worker used all its attempts and the DDL still fails validation or its
+    unit tests. Review the remaining errors and fix the DDL manually, or run
+    the conversion again and retry failed entities.
+  FAILED_BROKEN_DEPENDENCIES: >-
+    An object this one depends on ended blocked or failed, so this object could
+    not be validated. Fix the dependencies first (see the dependency graph),
+    then run the conversion again and retry failed entities.
+  FAILED_ENV_ERROR: >-
+    The environment stopped the conversion (for example the object has neither
+    source code nor a converted DDL, or the validation database could not be
+    used). This is not a problem in the SQL code: resolve the reported error,
+    then run the conversion again and retry failed entities.
+  # An entity the run did not finish (no result yet).
+  unfinished: >-
+    The conversion has not finished this object: the run was interrupted or is
+    still in progress. Run the conversion again to process it.
+  default: >-
+    Manually review and convert the DDL. Check for cross-database references or
+    unsupported source features.
+
+# Readable names of entity results (the raw result is shown otherwise).
+result_labels:
+  BLOCKED_MISSING_OBJECTS: Blocked by missing objects
+
+unimplemented_recipe:
+  title: Constructs DMS could not convert (ERROR_TYPE / ERROR_UNIMPLEMENTED / ERROR_UNSUPPORTED)
+  steps:
+  - Replace each placeholder with the PostgreSQL equivalent of the source construct (see the source pane).
+  - Run pg_syntax_test and a pg_exec smoke test.
+
+target_test_recipe:
+  title: Behavioral discrepancy in PostgreSQL unit tests
+  steps:
+  - Open the Unit tests section below to inspect the failing scenario, inputs and assertion error.
+  - Compare how source.sql handles that scenario against pg.sql (check rounding/division, NULL vs. empty string, date arithmetic, transaction/exception handling and OUT/result-set columns).
+  - Update pg.sql and verify with both pg_syntax_test and unit_test.
+
+# Shared construct texts, referenced by both dialects below.
+_dynamic_ddl: &dynamic_ddl
+  id: dynamic_ddl
+  label: Dynamic DDL in strings
+  severity: high
+  pattern: |-
+    '\s*(?:CREATE|ALTER|DROP|TRUNCATE)\s+(?:OR\s+(?:ALTER|REPLACE)\s+)?(?:TABLE|INDEX|VIEW|PROC|PROCEDURE|FUNCTION|TRIGGER|SCHEMA|SEQUENCE|TYPE|PACKAGE)\b
+  note: >-
+    DDL built in string literals is not converted by DMS and not checked by
+    compilation. It runs with PostgreSQL rules: transactional DDL, lower-case
+    folding of unquoted identifiers and different catalog names.
+  steps:
+  - Translate each DDL string to PostgreSQL syntax by hand.
+  - Build identifiers with format('%I') and literals with format('%L').
+  - Prefer static DDL created by the migration over DDL issued at runtime.
+  - Run every branch with pg_exec, since compilation cannot see the strings.
+_merge_note: &merge_note >-
+  PostgreSQL 15+ supports MERGE, but without OUTPUT/$action and (before 17)
+  without WHEN NOT MATCHED BY SOURCE; older targets need INSERT ... ON CONFLICT.
+_merge_steps: &merge_steps
+- Check the target PostgreSQL version supports every MERGE branch used.
+- Replace OUTPUT with RETURNING (PostgreSQL 17+) or separate statements.
+- 'Re-test concurrency: MERGE locking differs from SQL Server / Oracle.'
+
+constructs:
+  sqlserver:
+  - id: dynamic_sql
+    label: Dynamic SQL (EXEC / sp_executesql)
+    severity: high
+    pattern: |-
+      \bsp_executesql\b|\bEXEC(?:UTE)?\s*\(\s*(?:@|N?')
+    note: >-
+      T-SQL builds statements at runtime with EXEC() or sp_executesql;
+      PL/pgSQL uses EXECUTE ... USING. SQL inside strings is not converted by
+      DMS and is not checked by compilation.
+    steps:
+    - Rewrite as EXECUTE format('...', ...) USING ...
+    - Translate the T-SQL text inside each string to PostgreSQL.
+    - Quote identifiers with %I and literals with %L.
+    - Exercise every branch with pg_exec.
+  - *dynamic_ddl
+  - id: cross_db
+    label: Cross-database / linked-server reference
+    severity: high
+    pattern: |-
+      \b(?:OPENQUERY|OPENROWSET|OPENDATASOURCE)\s*\(|(?:\[?\w+\]?\.){3}\[?\w+\]?|\b\w+\.\.\w+
+    note: >-
+      PostgreSQL cannot reference another database in a query. Linked
+      servers, four-part names and db..object references need postgres_fdw,
+      dblink or a schema consolidation.
+    steps:
+    - Decide whether the remote objects move into this database (as a schema) or stay remote.
+    - For remote objects create postgres_fdw foreign tables and reference them by schema-qualified name.
+    - Replace OPENQUERY/OPENROWSET with foreign tables or dblink().
+  - id: system_procs
+    label: Vendor-proprietary system procedures
+    severity: high
+    pattern: |-
+      \b(?:xp_\w+|sp_send_dbmail|sp_OA\w+|sp_getapplock|sp_releaseapplock|sp_addextendedproperty|sp_rename|sp_start_job|sp_trace\w*|sp_configure|sp_set_session_context|sp_MSforeach\w+|sp_ineachdb)\b|\bSESSION_CONTEXT\s*\(
+    note: >-
+      SQL Server system procedures have no PostgreSQL equivalent; they need
+      extensions (pg_cron, advisory locks, set_config) or application logic.
+    steps:
+    - 'Map each call: sp_getapplock -> pg_advisory_lock, SESSION_CONTEXT -> set_config/current_setting, jobs -> pg_cron, mail/OLE/xp_cmdshell -> application side.'
+    - Remove calls that only manage SQL Server metadata.
+  - id: cursors
+    label: Cursors and @@FETCH_STATUS
+    severity: medium
+    pattern: |-
+      \bDECLARE\s+@?\w+\s+(?:INSENSITIVE\s+|SCROLL\s+)?CURSOR\b|@@FETCH_STATUS|\bCURSOR_STATUS\b
+    note: >-
+      @@FETCH_STATUS has no direct equivalent. PL/pgSQL loops with FOR rec IN
+      query LOOP, or FETCH ... ; EXIT WHEN NOT FOUND.
+    steps:
+    - Replace the WHILE @@FETCH_STATUS = 0 loop with FOR rec IN <query> LOOP ... END LOOP.
+    - Prefer a set-based statement when the loop only updates rows.
+  - id: temp_tables
+    label: 'Temporary tables (#temp / ##global)'
+    severity: medium
+    pattern: |-
+      (?<![\w@#'])#{1,2}[A-Za-z_]\w*
+    note: >-
+      Temporary tables are created at runtime, so plpgsql_check cannot see
+      them; ##global temp tables need the pgtt extension or regular tables.
+    steps:
+    - Create the temp table with CREATE TEMP TABLE IF NOT EXISTS at the start of the routine.
+    - 'Use pgtt or an unlogged table for ##global temp tables.'
+    - Validate with pg_exec, since static checks skip them.
+  - id: table_vars
+    label: Table variables / table-valued parameters
+    severity: medium
+    pattern: |-
+      \bDECLARE\s+@\w+\s+(?:AS\s+)?TABLE\b|\bREADONLY\b
+    note: >-
+      PostgreSQL has no table variables; DMS maps them to temporary tables or
+      arrays of composite types.
+    steps:
+    - Use a temporary table or an array of a composite type.
+    - Table-valued parameters become array parameters.
+  - id: error_handling
+    label: TRY/CATCH, RAISERROR, THROW, @@ERROR
+    severity: medium
+    pattern: |-
+      \bBEGIN\s+TRY\b|\bRAISERROR\b|\bTHROW\b|@@ERROR\b|\bERROR_(?:NUMBER|MESSAGE|SEVERITY|STATE|LINE|PROCEDURE)\s*\(
+    note: >-
+      PL/pgSQL uses BEGIN ... EXCEPTION WHEN ... blocks, which roll back the
+      block. Error numbers become SQLSTATE codes, and errors abort the
+      statement instead of continuing with @@ERROR set.
+    steps:
+    - Map error numbers to SQLSTATE conditions.
+    - Wrap statements that T-SQL lets fail and continue in their own BEGIN ... EXCEPTION block.
+    - Replace RAISERROR/THROW with RAISE EXCEPTION ... USING ERRCODE.
+  - id: transactions
+    label: Explicit transaction control
+    severity: medium
+    pattern: |-
+      \bBEGIN\s+TRAN(?:SACTION)?\b|\bSAVE\s+TRAN(?:SACTION)?\b|@@TRANCOUNT|\bXACT_ABORT\b|\bROLLBACK\s+TRAN(?:SACTION)?\b|\bCOMMIT\s+TRAN(?:SACTION)?\b
+    note: >-
+      COMMIT/ROLLBACK are allowed only in procedures called outside an
+      explicit transaction, never in functions or triggers; nested
+      transaction counts (@@TRANCOUNT) do not exist.
+    steps:
+    - Keep transaction control in procedures only, or move it to the caller.
+    - Replace nested transactions with SAVEPOINTs or EXCEPTION blocks.
+  - id: xml_json
+    label: XML / JSON processing
+    severity: medium
+    pattern: |-
+      \bFOR\s+(?:XML|JSON)\b|\bOPEN(?:JSON|XML)\b|\.(?:nodes|value|query|exist|modify)\s*\(|\bJSON_(?:VALUE|QUERY|MODIFY)\s*\(|\bISJSON\s*\(
+    note: >-
+      XML methods and JSON functions map to xpath/XMLTABLE and jsonb
+      operators; FOR XML PATH aggregation becomes string_agg or xmlagg.
+    steps:
+    - Rewrite XML methods with xpath() / XMLTABLE.
+    - Rewrite JSON_VALUE/OPENJSON with jsonb operators or jsonb_path_query / jsonb_to_recordset.
+  - id: merge
+    label: MERGE statement
+    severity: medium
+    pattern: |-
+      \bMERGE\s+(?:INTO\s+)?[\[\w]
+    note: *merge_note
+    steps: *merge_steps
+  - id: output_clause
+    label: OUTPUT clause
+    severity: medium
+    pattern: |-
+      \bOUTPUT\s+(?:inserted|deleted|\$action)\b
+    note: >-
+      OUTPUT becomes RETURNING; before PostgreSQL 18 RETURNING cannot see the
+      old and the new values together.
+    steps:
+    - Replace OUTPUT ... INTO with RETURNING ... INTO or a data-modifying CTE.
+  - id: trigger_pseudo_tables
+    label: inserted / deleted pseudo-tables
+    severity: medium
+    types: [DATABASE_ENTITY_TYPE_TRIGGER]
+    pattern: |-
+      \b(?:inserted|deleted)\b
+    note: >-
+      PostgreSQL row triggers use NEW/OLD; statement triggers need REFERENCING
+      NEW/OLD TABLE transition tables, which cannot be combined with several
+      events on one trigger.
+    steps:
+    - Prefer FOR EACH ROW with NEW/OLD.
+    - For statement triggers use one trigger per event with REFERENCING NEW TABLE AS inserted / OLD TABLE AS deleted.
+  - id: instead_of
+    label: INSTEAD OF triggers
+    severity: medium
+    pattern: |-
+      \bINSTEAD\s+OF\b
+    note: PostgreSQL supports INSTEAD OF triggers only on views and only FOR EACH ROW.
+    steps:
+    - On tables, use a BEFORE ... FOR EACH ROW trigger that returns NULL to skip the original operation.
+  - id: identity
+    label: Identity and row-count globals
+    severity: low
+    pattern: |-
+      @@IDENTITY|\bSCOPE_IDENTITY\s*\(|\bIDENT_CURRENT\s*\(|@@ROWCOUNT|\bIDENTITY_INSERT\b
+    note: Use INSERT ... RETURNING, GET DIAGNOSTICS n = ROW_COUNT and OVERRIDING SYSTEM VALUE.
+    steps:
+    - Check that GET DIAGNOSTICS directly follows the statement whose row count is read.
+  - id: goto_waitfor
+    label: GOTO / WAITFOR
+    severity: low
+    pattern: |-
+      \bGOTO\b|\bWAITFOR\b
+    note: PL/pgSQL has no GOTO (restructure with loops and EXIT); WAITFOR DELAY becomes pg_sleep.
+    steps:
+    - Restructure GOTO jumps into loops / EXIT / CONTINUE.
+  - id: builtins
+    label: Vendor-proprietary built-in functions
+    severity: low
+    pattern: |-
+      \b(?:ISNULL|GETDATE|GETUTCDATE|SYSDATETIME|DATEADD|DATEDIFF|DATEPART|DATENAME|CONVERT|TRY_CONVERT|TRY_CAST|CHARINDEX|PATINDEX|LEN|STUFF|REPLICATE|IIF|CHOOSE|FORMAT|NEWID|EOMONTH|SPACE|QUOTENAME|STRING_SPLIT)\s*\(
+    note: >-
+      DMS maps most built-ins; check NULL, collation and rounding semantics
+      (LEN ignores trailing blanks, CONVERT styles change date formats,
+      DATEDIFF counts boundaries).
+    steps:
+    - Spot-check results of converted built-ins with pg_exec.
+  - id: vendor_types
+    label: Vendor-specific data types
+    severity: low
+    pattern: |-
+      \b(?:TINYINT|MONEY|SMALLMONEY|DATETIME2?|SMALLDATETIME|DATETIMEOFFSET|UNIQUEIDENTIFIER|SQL_VARIANT|HIERARCHYID|GEOGRAPHY|GEOMETRY|IMAGE|NTEXT)\b
+    note: >-
+      Mapped to smallint, numeric, timestamp, uuid, text or bytea; tinyint
+      loses its 0-255 range check and datetime rounding differs.
+    steps:
+    - Add CHECK constraints where the original range matters.
+  oracle:
+  - id: autonomous
+    label: PRAGMA AUTONOMOUS_TRANSACTION
+    severity: high
+    pattern: |-
+      \bPRAGMA\s+AUTONOMOUS_TRANSACTION\b
+    note: Autonomous transactions are not natively supported in PostgreSQL.
+    steps:
+    - Run the autonomous part through a dblink loopback connection, or the pg_background extension.
+    - For logging only, consider RAISE LOG or a separate logging service.
+    script: autonomous
+  - id: dynamic_sql
+    label: Dynamic SQL (EXECUTE IMMEDIATE / DBMS_SQL)
+    severity: high
+    pattern: |-
+      \bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\b
+    note: >-
+      SQL inside strings is not converted by DMS and not checked by
+      compilation; PL/pgSQL uses EXECUTE ... USING.
+    steps:
+    - Rewrite as EXECUTE format(...) USING ...
+    - Translate each string to PostgreSQL syntax.
+    - Exercise every branch with pg_exec.
+  - *dynamic_ddl
+  - id: db_links
+    label: Database links
+    severity: high
+    pattern: |-
+      \b\w+(?:\.\w+)?@\w+\b
+    note: PostgreSQL cannot query another database directly; database links need postgres_fdw or dblink.
+    steps:
+    - Create postgres_fdw foreign tables for remote objects.
+    - Replace remote procedure calls with dblink_exec or application logic.
+  - id: supplied_packages
+    label: Oracle-supplied packages (DBMS_*, UTL_*)
+    severity: high
+    pattern: |-
+      \b(?:DBMS_(?!OUTPUT\b)\w+|UTL_\w+|APEX_\w+|OWA_\w+|HTP)\.
+    note: >-
+      Vendor-proprietary packages need the orafce extension, other extensions
+      (pg_cron, pgcrypto) or rewrites.
+    steps:
+    - Install orafce for the covered packages.
+    - Map DBMS_SCHEDULER/DBMS_JOB to pg_cron, DBMS_CRYPTO to pgcrypto, UTL_FILE/UTL_HTTP to application logic.
+  - id: pipelined
+    label: Pipelined table functions
+    severity: high
+    pattern: |-
+      \bPIPELINED\b|\bPIPE\s+ROW\b
+    note: PIPE ROW becomes RETURN NEXT / RETURN QUERY in a set-returning function.
+    steps:
+    - Rewrite as RETURNS SETOF / RETURNS TABLE with RETURN NEXT.
+  - id: connect_by
+    label: Hierarchical queries (CONNECT BY)
+    severity: medium
+    pattern: |-
+      \bCONNECT\s+BY\b|\bSYS_CONNECT_BY_PATH\b
+    note: CONNECT BY becomes a recursive CTE (WITH RECURSIVE).
+    steps:
+    - Rewrite with WITH RECURSIVE; emulate LEVEL with a counter.
+  - id: bulk
+    label: BULK COLLECT / FORALL
+    severity: medium
+    pattern: |-
+      \bBULK\s+COLLECT\b|\bFORALL\b
+    note: PL/pgSQL has no bulk binds; use arrays with array_agg / unnest or set-based statements.
+    steps:
+    - Replace FORALL with one set-based statement over unnest().
+  - id: collections
+    label: Collections (TABLE OF, VARRAY, INDEX BY)
+    severity: medium
+    pattern: |-
+      \bTABLE\s+OF\b|\bVARRAY\b|\bINDEX\s+BY\b
+    note: Collections map to PostgreSQL arrays or temporary tables; associative arrays need hstore/jsonb.
+    steps:
+    - Use arrays, or jsonb for INDEX BY VARCHAR2 maps.
+  - id: ref_cursors
+    label: Cursors and REF CURSOR
+    severity: medium
+    pattern: |-
+      \bREF\s+CURSOR\b|\bSYS_REFCURSOR\b|\bCURSOR\s+\w+\s+IS\b
+    note: REF CURSOR becomes refcursor; callers must fetch inside the same transaction.
+    steps:
+    - Check callers fetch the refcursor before the transaction ends.
+  - id: exceptions
+    label: Exception handling (RAISE_APPLICATION_ERROR, SQLCODE)
+    severity: medium
+    pattern: |-
+      \bRAISE_APPLICATION_ERROR\b|\bPRAGMA\s+EXCEPTION_INIT\b|\bSQLCODE\b
+    note: Oracle error numbers become SQLSTATE codes; EXCEPTION blocks roll back the block in PostgreSQL.
+    steps:
+    - Map error numbers to SQLSTATE values (RAISE ... USING ERRCODE).
+  - id: transactions
+    label: Transaction control in routines
+    severity: medium
+    pattern: |-
+      \bCOMMIT\b|\bROLLBACK\b|\bSAVEPOINT\b
+    note: >-
+      COMMIT/ROLLBACK are allowed only in procedures called outside an
+      explicit transaction, never in functions or triggers.
+    steps:
+    - Move transaction control to procedures or to the caller.
+  - id: outer_join_plus
+    label: Oracle (+) outer joins
+    severity: medium
+    pattern: |-
+      \(\+\)
+    note: (+) joins become ANSI LEFT/RIGHT JOIN.
+    steps:
+    - Check the converted join keeps every (+) predicate.
+  - id: global_temp
+    label: Global temporary tables
+    severity: medium
+    pattern: |-
+      \bGLOBAL\s+TEMPORARY\b
+    note: PostgreSQL temp tables are per session and not shared definitions; use pgtt or create them per session.
+    steps:
+    - Use the pgtt extension or CREATE TEMP TABLE per session.
+  - id: merge
+    label: MERGE statement
+    severity: medium
+    pattern: |-
+      \bMERGE\s+INTO\b
+    note: *merge_note
+    steps: *merge_steps
+  - id: instead_of
+    label: INSTEAD OF triggers
+    severity: medium
+    pattern: |-
+      \bINSTEAD\s+OF\b
+    note: PostgreSQL supports INSTEAD OF triggers only on views, FOR EACH ROW.
+    steps:
+    - Use BEFORE ... FOR EACH ROW returning NULL on tables.
+  - id: builtins
+    label: Vendor-proprietary built-in functions
+    severity: low
+    pattern: |-
+      \b(?:ROWNUM|NVL2?|DECODE|SYSDATE|SYSTIMESTAMP|ADD_MONTHS|MONTHS_BETWEEN|LISTAGG|INSTR)\b
+    note: Most map directly (COALESCE, CASE, now()); empty strings are not NULL in PostgreSQL.
+    steps:
+    - Check comparisons with '' that relied on Oracle's NULL rule.
+  - id: anchored_types
+    label: '%TYPE / %ROWTYPE anchors'
+    severity: low
+    pattern: |-
+      %(?:ROW)?TYPE\b
+    note: Supported by PL/pgSQL; the referenced objects must exist first.
+    steps:
+    - Check the referenced tables are created before the routine.

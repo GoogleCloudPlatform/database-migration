@@ -40,8 +40,9 @@ DMS Tenant Project ID on the Network Attachment.
 -   Refer to the
     `references/psci-private-connection/gcloud/private-connection-validate-only.sh`
     script to understand how to query for the DMS Tenant Project ID.
--   Update the Network Attachment to allowlist the discovered DMS Tenant Project
-    ID.
+-   Add the DMS Tenant Project ID to the Network Attachment's producer accept
+    list. Refer to
+    `references/psci-private-connection/gcloud/network-attachment-accept-list.sh`.
 -   **Fallback:** If `gcloud` is not available or the Tenant Project ID cannot
     be retrieved, fall back to updating the Network Attachment to use the
     `ACCEPT_AUTOMATIC` connection preference.

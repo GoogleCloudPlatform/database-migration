@@ -187,7 +187,8 @@ Based on the matched expert's reference mapping, proceed as follows:
         (`iac_root_path`) BEFORE invoking the subagent.
     *   **Strict Delegation:** Do NOT parse or discover infrastructure details
         yourself. You MUST delegate all infrastructure discovery analysis to the
-        `infrastructure-discoverer` subagent and wait for its JSON output.
+        `dms-create-migration-infrastructure-discoverer` subagent and wait for
+        its JSON output.
 
 5.  **Manual Advisory Execution**:
 

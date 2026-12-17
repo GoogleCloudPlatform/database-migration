@@ -1,0 +1,810 @@
+{#-
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+
+  Cloud Console-styled Resident Code Conversion report. Rendered by
+  scripts/generate_report.py, which provides the workspace data; report.css and
+  report.js are inlined so the output is a single self-contained file.
+-#}
+{%- set STATUS_HELP = {
+    'Fully Converted': 'The DDL DMS applies passes PostgreSQL compilation and plpgsql_check static analysis.',
+    'Action Required': 'Processed, but the DDL DMS applies still fails validation or was not updated in DMS.',
+} -%}
+{#- Dependency graph geometry and node colors. -#}
+{%- set ROW_H, NODE_H, NODE_W, GRAPH_W = 30, 22, 220, 760 -%}
+{%- set FILL = {'ok': '#e6f4ea', 'warn': '#fef7e0', 'err': '#fce8e6', 'info': '#f1f3f4'} -%}
+{%- set STROKE = {'ok': '#34a853', 'warn': '#f9ab00', 'err': '#ea4335', 'info': '#80868b'} -%}
+{%- macro chip(text, tone, title='', dot=True) -%}
+<span class="chip {{ tone }}"{% if title %} title="{{ title }}"{% endif %}>{% if dot %}<i></i>{% endif %}{{ text }}</span>
+{%- endmacro -%}
+{%- macro status_chip(rec) -%}
+{{ chip(rec.status, STATUS_TONE[rec.status], STATUS_HELP[rec.status]) }}
+{%- endmacro -%}
+{%- macro size_chip(size, dot=True) -%}{{ chip(size, SIZE_TONE[size], dot=dot) }}{%- endmacro -%}
+{%- macro column_changes(change, sep) -%}{% for c in change.get('columns', []) %}{{ c.from }} &rarr; {{ c.to }}{% if not loop.last %}{{ sep }}{% endif %}{% endfor %}{%- endmacro -%}
+{%- macro bar(segments, height=8) -%}
+{%- set total = segments | sum(attribute=0) or 1 -%}
+<div class="bar" style="height:{{ height }}px">
+{%- for value, tone, label in segments if value -%}
+<span class="seg {{ tone }}" style="width:{{ '%.3f' | format(100 * value / total) }}%" title="{{ label }}: {{ value }}"></span>
+{%- endfor -%}
+</div>
+{%- endmacro -%}
+{%- macro status_bar(counts, height=10) -%}
+{%- set segs = [] -%}
+{%- for s in STATUSES %}{% do segs.append((counts[loop.index0], STATUS_TONE[s], s)) %}{% endfor -%}
+{{ bar(segs, height) }}
+{%- endmacro -%}
+{%- macro pct(part, total) -%}{{ '%.1f' | format(100 * part / total if total else 0) | replace('.0', '') }}%{%- endmacro -%}
+{%- macro duration(seconds) -%}
+{%- if seconds is none -%}N/A
+{%- else -%}{%- set s = seconds | int -%}{%- set h, m = s // 3600, (s % 3600) // 60 -%}
+{%- if h %}{{ h }}h {{ m }}m {{ s % 60 }}s{% elif m %}{{ m }}m {{ s % 60 }}s{% else %}{{ s }}s{% endif -%}
+{%- endif -%}
+{%- endmacro -%}
+{%- macro obj_link(rec) -%}
+<a href="#obj-{{ rec.id }}" data-obj="{{ rec.id }}" class="mono">{{ rec.name }}</a>
+{%- endmacro -%}
+{%- macro names(recs, limit=6) -%}
+{%- for r in recs[:limit] %}{{ obj_link(r) }}{% if not loop.last %}, {% endif %}{% endfor -%}
+{%- if recs | length > limit %} <span class="muted">+{{ recs | length - limit }} more</span>{% endif -%}
+{%- endmacro -%}
+{%- macro status_cells(counts) -%}
+{%- for n in counts %}<td class="num">{{ n or '–' }}</td>{% endfor -%}
+{%- endmacro -%}
+{%- macro test_row(label, tc, mono=False, is_total=False) -%}
+{%- set tgt_run = tc.tgt_passed + tc.tgt_failed -%}
+<tr{% if is_total %} class="total"{% endif %}>
+  <td{% if mono %} class="mono"{% endif %}>{{ label }}</td>
+  <td class="num">{{ tc.objects }}</td>
+  <td class="num">{{ tc.fixed or '–' }}</td>
+  <td class="num">{{ tc.planned or '–' }}</td>
+  <td class="num">{% if tc.src_planned %}{{ tc.src_passed }} <span class="muted">/ {{ tc.src_planned }}</span>{% else %}–{% endif %}</td>
+  <td class="num">{% if tgt_run %}<b class="t-ok">{{ tc.tgt_passed }}</b>{% else %}–{% endif %}</td>
+  <td class="num">{% if tc.tgt_failed %}<b class="t-err">{{ tc.tgt_failed }}</b>{% else %}{{ '0' if tgt_run else '–' }}{% endif %}</td>
+  <td>{% if tgt_run %}<div class="rate"><span>{{ pct(tc.tgt_passed, tgt_run) }}</span>{{ bar([(tc.tgt_passed, 'ok', 'Passed'), (tc.tgt_failed, 'err', 'Failed')], 8) }}</div>{% else %}<span class="muted">–</span>{% endif %}</td>
+</tr>
+{%- endmacro -%}
+{%- macro size_card(head, n, segments) -%}
+<div class="size-card"><div class="size-head">{{ head }}<span class="size-n">{{ n }}</span></div>{{ bar(segments, 8) }}<div class="size-sub">{{ caller() }}</div></div>
+{%- endmacro -%}
+{%- macro kpi(title, value, unit='') -%}
+<div class="card kpi"><div class="kpi-title">{{ title }}</div><div class="kpi-val">{{ value }}{% if unit %} <span class="unit">{{ unit }}</span>{% endif %}</div>{{ caller() }}</div>
+{%- endmacro -%}
+{%- macro test_table(label, groups, overall, mono=False) -%}
+<table class="data">
+  <thead><tr><th>{{ label }}</th><th class="num">Objects</th><th class="num">Fixed Entities</th><th class="num">Planned Tests</th><th class="num">Passed Source Tests</th><th class="num">Passed Dest. Tests</th><th class="num">Failed Dest. Tests</th><th class="barcol">Dest. Pass Rate</th></tr></thead>
+  <tbody>
+  {%- for name, recs in groups %}{{ test_row(name, test_counts(recs), mono) }}{% endfor %}
+  {{ test_row('Overall', overall, is_total=True) }}
+  </tbody>
+</table>
+{%- endmacro -%}
+{%- macro unit_tests(rt) -%}
+{%- set rt_tgt = rt.tgt_passed + rt.tgt_failed -%}
+{%- if rt_tgt -%}
+  {{ chip(rt.tgt_passed ~ '/' ~ rt_tgt ~ ' dest', 'ok' if not rt.tgt_failed else 'err') }}
+  <div class="result mono">{% if rt.src_planned %}{{ rt.src_passed }}/{{ rt.src_planned }} src{% if rt.dest_only %} · +{{ rt.dest_only }} dest{% endif %}{% else %}dest only{% endif %}</div>
+{%- elif rt.src_planned -%}
+  {{ chip(rt.src_passed ~ '/' ~ rt.src_planned ~ ' src', 'info') }}
+  <div class="result mono">dest not run</div>
+{%- elif rt.planned -%}
+  {{ chip(rt.planned ~ ' dest', 'info') }}
+  <div class="result mono">dest not run</div>
+{%- else -%}
+  <span class="muted">–</span>
+{%- endif -%}
+{%- endmacro -%}
+{%- macro copy_button(target, label='Copy') -%}
+<button type="button" class="btn-text copy" data-copy="{{ target }}"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/></svg>{{ label }}</button>
+{%- endmacro -%}
+{%- macro code_table(id, lines, header='', header_tone='') -%}
+<table class="code" id="{{ id }}">
+{%- if header %}<tr class="virtual"><td class="ln"></td><td class="lc"><span class="ann {{ header_tone }}">{{ header }}</span></td></tr>{% endif -%}
+{%- for l in lines -%}
+<tr{% if l.get('tone') %} class="hl-{{ l.tone }}" title="{{ l.tip }}"{% endif %}><td class="ln">{{ l.n }}</td><td class="lc"><span class="src">{{ l.code }}</span>{% if l.get('ann') %}<span class="ann err">  {{ l.ann }}</span>{% endif %}</td></tr>
+{%- else -%}
+<tr class="virtual"><td class="ln"></td><td class="lc muted">(not available in the workspace tree)</td></tr>
+{%- endfor -%}
+</table>
+{%- endmacro -%}
+{%- macro finding(f) -%}
+<li>{{ chip(f.code, f.tone, dot=False) }} <span>{{ f.text }}</span>{% if f.note %}<span class="muted"> ({{ f.note }})</span>{% endif %}</li>
+{%- endmacro -%}
+{%- macro node(x, y, n) -%}
+<g><title>{{ n.title }}</title><rect x="{{ x }}" y="{{ y - NODE_H / 2 }}" width="{{ NODE_W }}" height="{{ NODE_H }}" rx="4" fill="{{ FILL[n.tone] }}" stroke="{{ STROKE[n.tone] }}"/><text x="{{ x + 8 }}" y="{{ y + 4 }}" class="gnode">{{ n.label | truncate(30, True, '…', 0) }}</text></g>
+{%- endmacro -%}
+{#- Versions of an object's PostgreSQL DDL: v0 ✗ compile → v1 ✓ 3/8 → v2 ✓ 8/8 (committed). -#}
+{%- macro trail(rf) -%}
+<span class="trail">
+{%- for v in rf.versions -%}
+{{ chip('v' ~ v.index ~ ' ' ~ v.text ~ (' · ' ~ v.reason_label ~ (' · hill climbing' if v.hill_climb else ' · first AI conversion') if v.index else '') ~ (' (committed)' if v.committed else ''), v.tone, ('starting pg.sql' if v.index == 0 else 'agent conversion ' ~ v.index ~ ' (' ~ v.reason_label ~ ('; hill climbing' if v.hill_climb else '; first AI conversion of the deterministic DDL') ~ (', improved' if v.improved else ', no improvement') ~ ')') ~ ' · ' ~ v.hash ~ (' · best' if v.best else '') ~ (' · current pg.sql' if v.final else ''), dot=False) }}{% if not loop.last %}<span class="muted"> &rarr; </span>{% endif %}
+{%- endfor -%}
+</span>
+{%- endmacro -%}
+{%- set OUTCOMES = [
+    ('automated', 'Automated out of the box', 'ok'),
+    ('refined', 'AI-refined, minor review', 'warn'),
+    ('manual', 'Manual redesign required', 'err'),
+] -%}
+{%- set hpd = model.hours_per_day -%}
+{%- set hours_text -%}
+{%- for s in SIZES %}{{ s }} {{ model.manual_hours[s] }}h{% if not loop.last %} / {% endif %}{% endfor -%}
+{%- endset -%}
+{%- set counts_all = status_counts(records) -%}
+{%- set t_all = test_counts(records) -%}
+{%- set has_tests = t_all.planned > 0 -%}
+{%- set tgt_run = t_all.tgt_passed + t_all.tgt_failed -%}
+{%- set total = records | length -%}
+{%- set stats = {
+    'converted': counts_all[0],
+    'automated': by_outcome.automated | length,
+    'refined': by_outcome.refined | length,
+    'manual': by_outcome.manual | length,
+    'loc': records | sum(attribute='src_loc'),
+    'schemas': records | map(attribute='schema') | unique | list | length,
+} -%}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RCC report · {{ workspace_id }}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap">
+<style>
+{{ asset('report.css') | safe }}
+</style>
+</head>
+<body>
+<header class="masthead">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><path fill="#ea4335" d="M30.3 15.7l2.6-2.6.2-1.1A16.7 16.7 0 0 0 7.6 16.2l.9-.1 5.2-.9.4-.4a9.3 9.3 0 0 1 12.6-1z"/><path fill="#4285f4" d="M37.6 18.8a16.8 16.8 0 0 0-5-8.2l-3.7 3.7a9.3 9.3 0 0 1 3.4 7.4v.7a4.6 4.6 0 1 1 0 9.3h-8.3l-.8.9v5l.8.8h8.3a12 12 0 0 0 5.3-19.6z"/><path fill="#34a853" d="M15.7 38.4H24v-6.6h-8.3a4.6 4.6 0 0 1-1.9-.4l-1.2.4-3.4 3.3-.3 1.2a12 12 0 0 0 6.8 2.1z"/><path fill="#fbbc05" d="M15.7 14.4a12 12 0 0 0-6.8 21.5l4.8-4.8a4.6 4.6 0 1 1 6.1-6.1l4.8-4.8a12 12 0 0 0-8.9-5.8z"/></svg>
+    <span><b>Google</b> Cloud</span>
+  </div>
+  <div class="product">
+    <svg class="product-logo" viewBox="0 0 24 24" fill="#4285F4" aria-hidden="true"><path d="m9.38 17.36-7.13-4.11v-2.59l7.13 4.12zm0 1.77L2.25 15v2.6l7.13 4.12zm0-8.71L4.69 7.7 2.25 6.38v2.5L9.38 13"/><path d="m9.38 21.73 7-4V15.1l-7 4m0-4.35 7-4h2.08v2.33h-1.68l-7.4 4.29zm0-1.77 7.41-4.28h2.44v1.36l2.51-2.51-2.51-2.5v1.32h-2.87l-1.23.72-1.06.61-2.72 1.57-2 1.15zm0-7.99 3.16 1.83 2.36-1.36-5.52-3.19z"/></svg>
+    <span>Database Migration Service</span>
+  </div>
+  <div class="project">&#9638; {{ project or 'project' }}{% if location %} · {{ location }}{% endif %}</div>
+  <span class="spacer"></span>
+  <div class="actions"><button type="button" class="btn-primary" id="print">Print / Save as PDF</button></div>
+</header>
+<div class="subheader">
+  <div class="crumbs"><span>Database Migration</span><span>Conversion workspaces</span><span>
+    {%- if project and location -%}
+    <a href="https://console.cloud.google.com/dbmigration/conversion-workspaces/locations/{{ location | urlencode }}/instances/{{ workspace_id | urlencode }}/conversion-editor?project={{ project | urlencode }}" target="_blank" rel="noopener noreferrer" title="Open the conversion workspace in the Google Cloud console">{{ workspace_id }}</a>
+    {%- else %}{{ workspace_id }}{% endif -%}
+  </span><span>Resident Code Conversion report</span></div>
+  <div class="title-row">
+    <h1>Resident Code Conversion report</h1>
+    <span class="dialect"><span class="badge src">{{ source_label }}</span>&rarr;<span class="badge dst">{{ target_label }}</span></span>
+    <span class="stamp">Workspace {{ workspace_id }} · generated {{ generated }}</span>
+  </div>
+</div>
+<nav class="tabs">
+  <a href="#executive" data-target="executive">Executive Summary</a>
+  <a href="#action" data-target="action">Required Action{% if action_items %} ({{ action_items | length }}){% endif %}</a>
+  <a href="#refactor" data-target="refactor">Refactor{% if operations %} ({{ operations | length }}){% endif %}</a>
+  <a href="#architect" data-target="architect">Architectural &amp; Complexity Matrix</a>
+  <a href="#dba" data-target="dba">DBA Detailed Object Breakdown</a>
+  <span class="spacer"></span>
+  {% for s in STATUSES %}
+  <a href="#dba" data-filter-status="{{ s }}" title="Show {{ s | lower }} objects">{{ chip(counts_all[loop.index0] ~ ' ' ~ s, STATUS_TONE[s]) }}</a>
+  {% endfor %}
+</nav>
+<main>
+{# ======================= Section A: Executive dashboard ======================= #}
+{% set ready = 100 * stats.converted / total if total else 0 %}
+{% set loop_s = timeline.get('loop_gross') %}
+<section id="executive" class="persona">
+  <div class="sec-head"><h2>Executive Summary</h2><p class="sub">Migration readiness, conversion velocity, business risk and effort distribution.</p></div>
+  <div class="kpis">
+    <div class="card kpi gauge-card">
+      <div class="kpi-title">RCC automation readiness</div>
+      {% set circ = 326.73 %}
+      <svg class="gauge" viewBox="0 0 120 120" role="img" aria-label="Readiness {{ '%.1f' | format(ready) }}%">
+        <circle cx="60" cy="60" r="52" fill="none" stroke="#e8eaed" stroke-width="11"/>
+        <circle cx="60" cy="60" r="52" fill="none" stroke="{{ '#34a853' if ready >= 85 else '#f9ab00' if ready >= 60 else '#ea4335' }}" stroke-width="11" stroke-linecap="round" stroke-dasharray="{{ '%.2f' | format(circ * ready / 100) }} {{ circ }}" transform="rotate(-90 60 60)"/>
+        <text x="60" y="62" text-anchor="middle" class="g-val">{{ '%.1f' | format(ready) }}%</text>
+        <text x="60" y="80" text-anchor="middle" class="g-sub">ready</text>
+      </svg>
+      <div class="kpi-sub">{{ stats.converted }} of {{ total }} objects pass PostgreSQL validation</div>
+    </div>
+    {% call kpi('Automated conversion', pct(stats.automated, total)) %}{{ bar([(stats.automated, 'ok', 'Automated'), (total - stats.automated, 'track', 'Other')]) }}<div class="kpi-sub">{{ stats.automated }} objects passed as converted by DMS, no changes</div>{% endcall %}
+    {% call kpi('AI-refined objects', stats.refined) %}{{ bar([(stats.refined, 'warn', 'AI-refined'), (total - stats.refined, 'track', 'Other')]) }}<div class="kpi-sub">{{ pct(stats.refined, total) }} repaired by AI and committed to DMS{% if has_tests and t_all.fixed_verified %} ({{ t_all.fixed_verified }} unit-test verified){% endif %}</div>{% endcall %}
+    {% call kpi('Manual effort saved (est.)', '%.1f days' | format(hours.saved / hpd)) %}<div class="kpi-sub">{{ hours.saved }} engineering hours at {{ hours_text }} per object</div>{% endcall %}
+    {% call kpi('Needs DBA attention', stats.manual) %}{{ bar([(stats.manual, 'warn', 'Action Required'), (total - stats.manual, 'track', 'Other')]) }}<div class="kpi-sub">{{ stats.manual }} action required; ~{{ '%.1f' | format(hours.remaining / hpd) }} days remaining</div>{% endcall %}
+    {% call kpi('Conversion velocity', '%.1f' | format(total / (loop_s / 60)) if loop_s else 'N/A', 'objects/min') %}<div class="kpi-sub">{{ total }} objects in a {{ duration(loop_s) }} conversion loop (bootstrap {{ duration(timeline.get('bootstrap_gross')) }})</div>{% endcall %}
+  </div>
+
+  <div class="callout"><div class="callout-icon">i</div><div>
+    <b>Executive briefing.</b>
+    Workspace <b>{{ workspace_id }}</b> holds <b>{{ total }}</b> {{ source_label }} database objects in {{ stats.schemas }} schema(s)
+    ({{ type_text }}; {{ '{:,}'.format(stats.loc) }} lines of source code).
+    <b>{{ stats.converted }} ({{ pct(stats.converted, total) }})</b> are ready for {{ target_label }} without manual work:
+    {{ stats.automated }} passed validation as converted by DMS and {{ stats.refined }} were repaired by AI, saving an estimated
+    <b>{{ '%.1f' | format(hours.saved / hpd) }} engineering days</b> of manual conversion.
+    <b>{{ stats.manual }}</b> object(s) still need DBA attention (failed validation), about {{ '%.1f' | format(hours.remaining / hpd) }} days of remaining effort
+    {%- set to_check = action_items | length - stats.manual %}
+    {%- if to_check %}, and <b>{{ to_check }}</b> converted object(s) still fail unit tests or skipped validation{% endif %}
+    {%- if action_items %} (see <a href="#action" data-target="action">Required action</a>){% endif %};
+    the overall risk profile is <b>{{ risk.level }}</b>.
+    {%- if has_tests %}
+    Unit test verification covers <b>{{ t_all.planned }}</b> scenario(s) across <b>{{ t_all.tested }}</b> object(s){% if t_all.dest_only %} ({{ t_all.dest_only }} destination-only from workspace operations){% endif %}:
+    {% if t_all.src_planned %}<b>{{ t_all.src_passed }}</b> passed on {{ source_label }}{% if tgt_run %}, and {% endif %}{% endif %}{% if tgt_run %}<b>{{ t_all.tgt_passed }}</b> passed / <b>{{ t_all.tgt_failed }}</b> failed on {{ target_label }} ({{ t_all.obj_tgt_passed }} object(s) passing all destination unit tests){% endif %}.
+    {%- if t_all.defects %} The tests caught <b>{{ t_all.defects }}</b> defect(s) in {{ t_all.defect_objects }} object(s) at the first {{ target_label }} run: {{ t_all.defects_fixed }} fixed since, {{ t_all.defects_open }} still open.{% endif %}
+    {%- endif %}
+    {%- if missing_objects %} {{ missing_objects | length }} object(s) referenced by the code are missing from the workspace and block {{ records | selectattr('missing_objects') | list | length }} object(s) (see Missing objects).{% endif %}
+    {%- if schema_changes %} {{ schema_changes | length }} object(s) are renamed or retyped by DMS mapping rules, used by {{ records | selectattr('deps.schema_changes') | list | length }} object(s){% if schema_adapted %}; the tests of {{ schema_adapted | length }} object(s) were adapted to the type changes{% endif %} (see Schema changes).{% endif %}
+    {%- if session.unvalidated_promotions %} <b>{{ session.unvalidated_promotions | length }}</b> object(s) were promoted via the validation bypass escape hatch without passing <span class="mono">pg_syntax_test</span> (<span class="mono">{{ session.unvalidated_promotions | join(', ') }}</span>).{% endif %}
+  </div></div>
+
+  {% if has_tests %}
+  <div class="card">
+    <h3>Unit test &amp; AI fix verification</h3>
+    <p class="sub">Behavioral unit tests generated from source.sql, executed on {{ source_label }}, converted to psycopg and executed against {{ target_label }} (plus any destination-only scenarios added in workspace operations).</p>
+    <div class="sizes">
+      {% call size_card(chip('Source tests', 'ok' if t_all.src_passed else 'info'), (t_all.src_passed ~ ' / ' ~ t_all.src_planned) if t_all.src_planned else '–', [(t_all.src_passed, 'ok', 'Passed on source'), (t_all.src_failed, 'err', 'Failed on source'), ((t_all.src_planned - t_all.src_passed - t_all.src_failed) if t_all.src_planned else 1, 'track', 'Not run')]) %}{% if t_all.src_planned %}{{ pct(t_all.src_passed, t_all.src_planned) }} passed across {{ t_all.tested }} object(s){% if t_all.src_failed %} · {{ t_all.src_failed }} failed{% endif %}{% else %}Destination-only scenarios ({{ t_all.dest_only }}){% endif %}{% endcall %}
+      {% call size_card(chip('Passed dest. tests', 'ok' if tgt_run and not t_all.tgt_failed else 'warn' if t_all.tgt_passed else 'info'), t_all.tgt_passed ~ (' / ' ~ tgt_run if tgt_run else ''), [(t_all.tgt_passed, 'ok', 'Passed on PostgreSQL'), (t_all.tgt_failed, 'err', 'Failed on PostgreSQL'), ((0 if tgt_run else 1), 'track', 'Not run')]) %}{% if tgt_run %}{{ pct(t_all.tgt_passed, tgt_run) }} of eligible scenarios · {{ t_all.obj_tgt_passed }} object(s) all-green{% else %}Destination tests not yet executed{% endif %}{% endcall %}
+      {% call size_card(chip('Failed dest. tests', 'err' if t_all.tgt_failed else 'ok'), t_all.tgt_failed, [(t_all.tgt_failed, 'err', 'Failed on PostgreSQL'), ((tgt_run - t_all.tgt_failed) if tgt_run else 1, 'track', 'Passed / other')]) %}{% if t_all.tgt_failed %}{{ t_all.obj_tgt_failed }} object(s) with failing {{ target_label }} unit tests{% elif tgt_run %}Zero destination test failures{% else %}Destination tests not yet executed{% endif %}{% endcall %}
+      {% call size_card(chip('Fixed entities', 'warn' if t_all.fixed else 'info'), t_all.fixed, [(t_all.fixed_verified, 'ok', 'Fixed & unit-test verified'), (t_all.fixed - t_all.fixed_verified, 'warn', 'Fixed'), (total - t_all.fixed, 'track', 'Unchanged / other')]) %}{{ pct(t_all.fixed, total) }} AI-repaired ({{ t_all.fixed_verified }} verified with passing dest. tests){% endcall %}
+    </div>
+    {% if t_all.defects or t_all.follow_up %}
+    <h4>Defects caught by tests</h4>
+    <p class="sub">Destination unit test cases that failed at their first {{ target_label }} run (against the DMS output, or against the compilation fix when the DMS output did not compile), and whether they pass now.</p>
+    <div class="sizes">
+      {% call size_card(chip('Defects caught', 'warn' if t_all.defects else 'ok'), t_all.defects, [(t_all.defects_fixed, 'ok', 'Fixed'), (t_all.defects_open, 'err', 'Still open'), ((0 if t_all.defects else 1), 'track', 'None')]) %}failing case(s) at the first run, in {{ t_all.defect_objects }} object(s){% endcall %}
+      {% call size_card(chip('Fixed since', 'ok' if t_all.defects_fixed else 'info'), t_all.defects_fixed, [(t_all.defects_fixed, 'ok', 'Fixed'), ((t_all.defects - t_all.defects_fixed) if t_all.defects else 1, 'track', 'Other')]) %}case(s) passing now · {{ t_all.defect_objects_fixed }} object(s) with every caught defect fixed{% endcall %}
+      {% call size_card(chip('Still open', 'err' if t_all.defects_open else 'ok'), t_all.defects_open, [(t_all.defects_open, 'err', 'Still open'), ((t_all.defects - t_all.defects_open) if t_all.defects else 1, 'track', 'Other')]) %}case(s) not passing now, in {{ t_all.defect_objects_open }} object(s){% endcall %}
+      {% call size_card(chip('Follow-up tests', 'info'), t_all.follow_up, [(t_all.follow_up_defects, 'warn', 'Failed at the first run'), (t_all.follow_up - t_all.follow_up_defects if t_all.follow_up else 1, 'track', 'Other')]) %}case(s) generated from Developer notes · {{ t_all.follow_up_defects }} failed at their first run (defects found by follow-up tests){% endcall %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if refinement.objects %}
+  {% set rf = refinement %}
+  {% set n_ref = rf.refined | length %}
+  <div class="card">
+    <h3>Refinement rounds</h3>
+    <p class="sub">Versions of each object's PostgreSQL DDL (version 0 is the starting pg.sql, then each candidate written to fix compilation or unit tests). A version improves when it beats every earlier version: it compiles where they did not, or passes more unit tests. Every candidate is a conversion of pg.sql by the agent, written for a <b>syntax fix</b>, <b>failing tests</b> or <b>failing follow-up tests</b> (tests generated from the Developer's notes). <b>Hill climbing</b> counts every agent conversion except the first AI conversion of a deterministic starting DDL: when the starting DDL was already converted by AI on the DMS backend, or edited by a user, every agent conversion counts. It shows whether the AI-converted DDL had to be fixed again, for any reason. {{ rf.objects }} object(s) have a refinement history; {{ n_ref }} got at least one candidate.</p>
+    {% if rf.refined %}
+    <div class="sizes">
+      {% call size_card(chip('Candidates written', 'info'), n_ref, [(rf.by_candidates[0][1], 'ok', '1 candidate'), (rf.by_candidates[1][1], 'warn', '2 candidates'), (rf.by_candidates[2][1], 'err', '3+ candidates')]) %}{% for label, n in rf.by_candidates %}{{ label }}: {{ n }}{% if not loop.last %} · {% endif %}{% endfor %} object(s){% endcall %}
+      {% set cr = rf.conversions_by_reason %}
+      {% call size_card(chip('Agent conversions', 'info'), rf.conversions, [(cr.syntax, 'err', 'Syntax fix'), (cr.test, 'warn', 'Failing tests'), (cr.follow_up, 'info', 'Failing follow-up tests')]) %}syntax fix: {{ cr.syntax }} · failing tests: {{ cr.test }} · failing follow-up tests: {{ cr.follow_up }}{% endcall %}
+      {% call size_card(chip('Hill climbing', 'warn' if rf.hill_climb else 'ok'), rf.hill_climb, [(rf.hill_climb, 'warn', 'Hill climbing'), (rf.conversions - rf.hill_climb, 'ok', 'First AI conversion')]) %}of {{ rf.conversions }} agent conversion(s) · {{ rf.conversions - rf.hill_climb }} first AI conversion(s) of a deterministic DDL{% endcall %}
+      {% call size_card(chip('AI DDL fixed again', 'warn' if rf.climbed_objects else 'ok'), rf.climbed_objects ~ ' / ' ~ rf.ai_objects, [(rf.climb_rounds[0][1], 'warn', '1 round'), (rf.climb_rounds[1][1], 'err', '2 rounds'), (rf.climb_rounds[2][1], 'err', '3+ rounds'), (rf.ai_objects - rf.climbed_objects, 'ok', 'Kept as converted')]) %}object(s) whose AI-converted DDL had to be fixed again · {% for label, n in rf.climb_rounds %}{{ label }} round(s): {{ n }}{% if not loop.last %} · {% endif %}{% endfor %}{% endcall %}
+    </div>
+    <table class="data">
+      <thead><tr><th>Object</th><th class="num">Candidates</th><th class="num">Improvements</th><th>Versions</th><th>Status</th></tr></thead>
+      <tbody>
+      {% for r in rf.refined %}
+        <tr><td>{{ obj_link(r) }}</td><td class="num">{{ r.refinement.candidates }}</td><td class="num">{{ r.refinement.improvements }}</td><td>{{ trail(r.refinement) }}</td><td>{{ status_chip(r) }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">No object needed a candidate: every recorded starting pg.sql was kept.</p>{% endif %}
+  </div>
+  {% endif %}
+
+  <div class="grid2">
+    <div class="card">
+      <h3>Effort distribution</h3>
+      <p class="sub">Automated vs. manual effort, by object count (hours are manual-conversion estimates per complexity size).</p>
+      {% set segs = [] %}{% for key, label, tone in OUTCOMES %}{% do segs.append((stats[key], tone, label)) %}{% endfor %}
+      {{ bar(segs, 18) }}
+      <div class="legend">
+        {% for key, label, tone in OUTCOMES %}
+        <div class="legend-row"><span class="sw {{ tone }}"></span><span class="lg-label">{{ label }}</span><span class="lg-val">{{ stats[key] }}</span><span class="lg-pct">{{ pct(stats[key], total) }}</span><span class="lg-h">{{ hours[key] }}h est.</span></div>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="card">
+      <h3>Business risk profile {{ chip(risk.level, risk.tone) }}</h3>
+      <ul class="reasons">
+        <li>{{ '%.1f' | format(risk.share) | replace('.0', '') }}% of the objects ({{ stats.manual }}) need manual work before cut-over.</li>
+        <li>{{ risk.high_all }} object(s) use high-impact constructs (dynamic SQL, cross-database references, proprietary packages); {{ risk.high_open }} of them are not converted yet.</li>
+        <li>{{ risk.critical_open }} Critical-size object(s) are still open.</li>
+      </ul>
+      {% if session.evicted or session.unvalidated_promotions %}
+      <h4>Session health</h4>
+      <ul class="reasons">
+        {% if session.unvalidated_promotions %}<li>{{ session.unvalidated_promotions | length }} object(s) were promoted without passing <span class="mono">pg_syntax_test</span> (validation bypass escape hatch): <span class="mono">{{ session.unvalidated_promotions | join(', ') }}</span>.</li>{% endif %}
+        {% if session.evicted %}<li>{{ session.evicted | length }} worker(s) stopped progressing and were evicted: <span class="mono">{{ session.evicted | join(', ') }}</span>.</li>{% endif %}
+      </ul>
+      {% endif %}
+      <h4>Timeline</h4>
+      <dl class="facts">
+        <dt>Start</dt><dd>{{ timeline.start_time.strftime('%Y-%m-%d %H:%M:%SZ') if timeline.get('start_time') else 'N/A' }}</dd>
+        <dt>End</dt><dd>{{ timeline.end_time.strftime('%Y-%m-%d %H:%M:%SZ') if timeline.get('end_time') else 'N/A' }}</dd>
+        <dt>Bootstrap</dt><dd>{{ duration(timeline.get('bootstrap_gross')) }}</dd>
+        <dt>Conversion loop</dt><dd>{{ duration(loop_s) }}</dd>
+      </dl>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Risk heatmap</h3>
+    <p class="sub">Objects per type that use high-impact source constructs (detected in source.sql). High-impact constructs of the source dialect are listed even when absent.</p>
+    {% set rgb = {'high': '234,67,53', 'medium': '249,171,0', 'low': '26,115,232'} %}
+    <table class="data heatmap">
+      <thead><tr><th>Construct</th><th>Impact</th>{% for c in heatmap.columns %}<th class="num">{{ c }}</th>{% endfor %}<th class="num">Objects</th><th class="num">Not converted</th></tr></thead>
+      <tbody>
+      {% for row in heatmap.rows %}
+        {% set sev = row.c.severity %}
+        <tr><td>{{ row.c.label }}</td><td>{{ chip(sev | title, SEV_TONE[sev]) }}</td>
+          {%- for n in row.cells -%}
+            {% if n %}<td class="num heat" style="background:rgba({{ rgb[sev] }},{{ '%.2f' | format(0.15 + 0.75 * n / heatmap.peak) }})">{{ n }}</td>{% else %}<td class="num muted">–</td>{% endif %}
+          {%- endfor -%}
+          <td class="num"><b>{{ row.recs | length }}</b></td><td class="num">{{ row.open or '–' }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{# ======================= Section: Required action ======================= #}
+<section id="action" class="persona">
+  <div class="sec-head"><h2>Required Action</h2><p class="sub">The objects that still need fixing and what is wrong with each, the objects missing from the migration, and the dialect differences to keep in mind while fixing.</p></div>
+  <div class="card">
+    <h3>Objects to fix{% if action_items %} {{ chip(action_items | length, 'warn', dot=False) }}{% endif %}</h3>
+    {% if action_items %}
+    <p class="sub">Objects that are not converted, or that are converted but still fail PostgreSQL unit tests or skipped validation. Objects that do not wait for another object of this list come first. Click an object for its findings, remediation recipes and code.</p>
+    <table class="data todo">
+      <thead><tr><th>Object</th><th>Type</th><th>Result</th>{% if has_tests %}<th>Unit tests</th>{% endif %}<th>What is still the problem</th></tr></thead>
+      <tbody>
+      {% for r in action_items %}
+        {% set a = r.action %}
+        <tr>
+          <td>{{ obj_link(r) }}</td>
+          <td>{{ r.type_label }}</td>
+          <td>{{ status_chip(r) }}<div class="result mono">{{ r.result }}</div></td>
+          {% if has_tests %}<td>{% if r.tests.planned %}{{ unit_tests(r.tests) }}{% else %}<span class="muted">{{ r.test_plan or '–' }}</span>{% endif %}</td>{% endif %}
+          <td>
+            <div class="problem">{{ a.summary }}</div>
+            {% if a.blockers %}<div class="result">Depends on objects that also need fixing: {{ names(a.blockers) }}</div>{% endif %}
+            {% if a.details %}
+            <ul class="findings">{% for f in a.details[:4] %}{{ finding(f) }}{% endfor %}</ul>
+            {% if a.details | length > 4 %}<div class="result">+{{ a.details | length - 4 }} more in the object's findings</div>{% endif %}
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">No object needs fixing: every object is converted and validated, and no PostgreSQL unit test fails.</p>
+    {% endif %}
+  </div>
+
+  {% if missing_objects %}
+  <div class="card">
+    <h3>Missing objects</h3>
+    <p class="sub">Objects the code references that no entity of the conversion workspace creates (for example tables that are not part of the migration). The blocked objects cannot compile or run until the missing objects are added to the migration or the references are removed; then run the conversion again for them.</p>
+    <table class="data">
+      <thead><tr><th>Missing object</th><th class="num">Blocked count</th><th>Blocked objects</th></tr></thead>
+      <tbody>
+      {% for m in missing_objects %}
+        <tr><td class="mono">{{ m.name }}</td><td class="num">{{ m.recs | length }}</td><td>{{ names(m.recs) }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <h3>Target dialect compatibility notes</h3>
+    <p class="lead">{{ source_label }} &rarr; {{ target_label }}. {{ dialect_intro }}</p>
+    {% set notes = heatmap.rows | selectattr('recs') | list %}
+    {% if notes %}
+    <div class="notes">
+      {% for n in notes %}
+      <div class="note-card {{ SEV_TONE[n.c.severity] }}">
+        <div class="note-head"><b>{{ n.c.label }}</b>{{ chip(n.c.severity | title ~ ' impact', SEV_TONE[n.c.severity]) }}</div>
+        <p>{{ n.c.note }}</p>
+        <p class="sub">{{ n.recs | length }} object(s), {{ n.open }} not converted: {{ names(n.recs, 5) }}</p>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}<p class="muted">No dialect-specific constructs detected.</p>{% endif %}
+  </div>
+</section>
+
+{# ================= Section: Refactor (workspace operations) ================= #}
+{% set VALIDATION_TONE = {'passed': 'ok', 'failed': 'err', 'fails only with pre-existing errors': 'warn'} %}
+<section id="refactor" class="persona">
+  <div class="sec-head"><h2>Refactor</h2><p class="sub">Workspace operations requested after the conversion: the request, the questions and answers, what was changed and the end state. Click a row for the details.</p></div>
+  <div class="card grid-card">
+    {% if operations %}
+    <div class="table-wrap">
+      <table class="data grid ops" id="ops">
+        <thead><tr><th>Started</th><th>Request</th><th class="num">Entities changed</th><th class="num">Validated dependents</th><th>End state</th><th>Outcome</th><th></th></tr></thead>
+        <tbody>
+        {% for op in operations | reverse %}
+          <tr class="op" id="op-{{ op.id }}" data-op-id="{{ op.id }}" tabindex="0" aria-expanded="false">
+            <td class="mono">{{ op.started }}</td>
+            <td class="name">{{ op.synopsis }}</td>
+            <td class="num">{{ op.changed }}{% if op.committed < op.changed %} <span class="muted">({{ op.committed }} committed)</span>{% endif %}</td>
+            <td class="num">{{ op.validated or '–' }}</td>
+            <td>{{ chip(op.state, op.tone) }}</td>
+            <td>{{ op.outcome or '–' }}</td>
+            <td class="expander" aria-hidden="true">&#9662;</td>
+          </tr>
+          <tr class="drawer" id="op-d-{{ op.id }}" hidden><td colspan="7"><div class="drawer-body">
+            <div class="drawer-head"><h3>{{ op.synopsis }}</h3>{{ chip(op.state, op.tone) }}</div>
+            {% if not op.recorded %}<p class="muted">This operation has no operation.json (it predates the Refactor tab or did not finish); see journal.md in its directory.</p>{% endif %}
+            <div class="grid2">
+              <div>
+                <h4>User request</h4>
+                <blockquote class="request">{{ op.request or '–' }}</blockquote>
+                <h4>Questions &amp; answers</h4>
+                {% if op.conversation %}
+                <ol class="qa">
+                  {% for c in op.conversation %}<li><div class="q"><b>Q:</b> {{ c.get('question', '') }}</div><div class="a"><b>A:</b> {{ c.get('answer', '') }}</div></li>{% endfor %}
+                </ol>
+                {% else %}<p class="muted">No follow-up questions.</p>{% endif %}
+              </div>
+              <div>
+                <h4>What was done</h4>
+                <p>{{ op.summary or '–' }}</p>
+                <dl class="facts">
+                  <dt>End state</dt><dd>{{ chip(op.state, op.tone) }} {{ op.outcome }}</dd>
+                  <dt>Started</dt><dd>{{ op.started }}</dd>
+                  <dt>Finished</dt><dd>{{ op.finished or '–' }}</dd>
+                  <dt>Entities</dt><dd>{{ op.changed }} changed, {{ op.validated }} validated unchanged</dd>
+                  <dt>Directory</dt><dd class="mono">operations/{{ op.dir }}</dd>
+                </dl>
+              </div>
+            </div>
+            {% if op.attention %}
+            <div class="callout warn"><div class="callout-icon">!</div><div><b>Attention.</b><ul class="reasons">{% for a in op.attention %}<li>{{ a }}</li>{% endfor %}</ul></div></div>
+            {% endif %}
+            <h4>Entities affected</h4>
+            {% if op.entities %}
+            <table class="data">
+              <thead><tr><th>Entity</th><th>Role</th><th>Change</th><th>Validation</th><th>Promoted</th><th>Committed to DMS</th></tr></thead>
+              <tbody>
+              {% for e in op.entities %}
+                <tr><td>{% if e.rec %}{{ obj_link(e.rec) }}{% else %}<span class="mono">{{ e.name }}</span>{% endif %}</td>
+                  <td>{{ e.get('role', '') }}</td><td>{{ e.get('change') or '–' }}</td>
+                  <td>{% if e.get('validation') %}{{ chip(e.validation, VALIDATION_TONE.get(e.validation, 'info')) }}{% else %}–{% endif %}</td>
+                  <td>{{ '✓' if e.get('promoted') else '–' }}</td><td>{{ '✓' if e.get('committed') else '–' }}</td></tr>
+              {% endfor %}
+              </tbody>
+            </table>
+            {% else %}<p class="muted">No entities were changed.</p>{% endif %}
+            {% if op.dependency_changes %}
+            <h4>Dependency changes</h4>
+            <ul class="reasons">{% for d in op.dependency_changes %}<li>{{ d }}</li>{% endfor %}</ul>
+            {% endif %}
+            {% if op.validation %}
+            <h4>Validation</h4>
+            <p>{{ op.validation }}</p>
+            {% endif %}
+            {% if op.new_objects %}
+            <h4>New objects</h4>
+            <ul class="reasons">{% for o in op.new_objects %}<li><span class="mono">{{ o.get('object', '') }}</span> appended to <span class="mono">{{ path_to_fullname(o.get('entity_path', '')) }}</span></li>{% endfor %}</ul>
+            {% endif %}
+            {% for e in op.entities if e.diff %}
+            <details class="acc"><summary>Diff: {{ e.name }}</summary><pre class="diff">{% for d in e.diff %}<span class="{{ d.cls }}">{{ d.text }}</span>{% endfor %}</pre></details>
+            {% endfor %}
+          </div></td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted empty-msg">No workspace operations yet. Changes the user requests after the conversion (see references/workspace_operations_instructions.md) are listed here.</p>
+    {% endif %}
+  </div>
+</section>
+
+{# =================== Section B: Technical architect matrix =================== #}
+<section id="architect" class="persona">
+  <div class="sec-head"><h2>Architectural &amp; Complexity Matrix</h2><p class="sub">Object categories, unit test breakdown, complexity classification and schema changes.</p></div>
+  <div class="card">
+    <h3>Object category breakdown</h3>
+    <table class="data">
+      <thead><tr><th>Category</th><th>Breakdown</th><th class="num">Objects</th>{% for s in STATUSES %}<th class="num">{{ s }}</th>{% endfor %}<th class="num">AI-Fixed</th><th class="num">Source LOC</th><th class="num">Avg. cyclomatic</th><th class="barcol">Distribution</th></tr></thead>
+      <tbody>
+      {% for row in categories %}
+        {% set recs = row.recs %}
+        {% if recs %}
+        {% set counts = status_counts(recs) %}
+        {% set fixed_n = recs | selectattr('outcome', 'eq', 'refined') | list | length %}
+        <tr><td>{{ row.label }}</td><td>{{ row.breakdown }}</td><td class="num">{{ recs | length }}</td>{{ status_cells(counts) }}<td class="num">{{ fixed_n or '–' }}</td><td class="num">{{ '{:,}'.format(recs | sum(attribute='src_loc')) }}</td><td class="num">{{ '%.1f' | format((recs | sum(attribute='cyclomatic')) / (recs | length)) }}</td><td>{{ status_bar(counts) }}</td></tr>
+        {% else %}
+        <tr class="empty"><td>{{ row.label }}</td><td class="muted">none in this workspace</td><td class="num muted">0</td>{% for _ in range(STATUSES | length + 3) %}<td class="num muted">–</td>{% endfor %}<td></td></tr>
+        {% endif %}
+      {% endfor %}
+        <tr class="total"><td>Total</td><td></td><td class="num">{{ total }}</td>{{ status_cells(counts_all) }}<td class="num">{{ stats.refined or '–' }}</td><td class="num">{{ '{:,}'.format(stats.loc) }}</td><td></td><td>{{ status_bar(counts_all) }}</td></tr>
+      </tbody>
+    </table>
+    <h4>By schema</h4>
+    <table class="data">
+      <thead><tr><th>Schema</th><th class="num">Objects</th>{% for s in STATUSES %}<th class="num">{{ s }}</th>{% endfor %}<th class="num">AI-Fixed</th><th class="num">Source LOC</th><th class="barcol">Distribution</th></tr></thead>
+      <tbody>
+      {% for schema, recs in records | groupby('schema') %}
+        {% set counts = status_counts(recs) %}
+        {% set fixed_n = recs | selectattr('outcome', 'eq', 'refined') | list | length %}
+        <tr><td class="mono">{{ schema }}</td><td class="num">{{ recs | length }}</td>{{ status_cells(counts) }}<td class="num">{{ fixed_n or '–' }}</td><td class="num">{{ '{:,}'.format(recs | sum(attribute='src_loc')) }}</td><td>{{ status_bar(counts) }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if has_tests %}
+  <div class="card">
+    <h3>Unit test &amp; fix breakdown</h3>
+    <p class="sub">Passed source unit tests, passed/failed destination ({{ target_label }}) unit tests, and AI-fixed entities per object type and per schema.</p>
+    <h4>By object type</h4>
+    {{ test_table('Object Type', type_groups, t_all) }}
+    <h4>By schema</h4>
+    {{ test_table('Schema', records | groupby('schema'), t_all, mono=True) }}
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <h3>Complexity classification</h3>
+    <p class="sub">T-shirt sizes from lines of code, cyclomatic complexity (decision points), dependencies and risky constructs in source.sql.</p>
+    <div class="sizes">
+      {% for size in SIZES %}
+      {% set counts = status_counts(records | selectattr('size', 'eq', size) | list) %}
+      <div class="size-card">
+        <div class="size-head">{{ size_chip(size) }}<span class="size-n">{{ counts | sum }}</span></div>
+        {{ status_bar(counts, 8) }}
+        <div class="size-sub">
+          {%- set parts = [] -%}
+          {%- for i in range(STATUSES | length) if counts[i] %}{% do parts.append(counts[i] ~ ' ' ~ STATUSES[i] | lower) %}{% endfor -%}
+          {{ parts | join(' · ') or 'none' }}
+        </div>
+        <div class="size-sub muted">~{{ model.manual_hours[size] }}h manual each</div>
+      </div>
+      {% endfor %}
+    </div>
+    <p class="rule">Score = LOC points (&gt;{{ model.loc_steps | join('/&gt;') | safe }} lines) + cyclomatic points (&gt;{{ model.cyclomatic_steps | join('/&gt;') | safe }}) + dependency points (&gt;{{ model.dependency_steps | join('/&gt;') | safe }} objects) + construct points (2 per high-impact, 1 per medium, max 3). Low 0–{{ model.low_max }}, Medium {{ model.low_max + 1 }}–{{ model.medium_max }}, High {{ model.medium_max + 1 }}–{{ model.high_max }}, Critical {{ model.high_max + 1 }}+.</p>
+    <h4>Most complex objects</h4>
+    <table class="data">
+      <thead><tr><th>Object</th><th>Type</th><th>Size</th><th class="num">Score</th><th class="num">LOC</th><th class="num">Cyclomatic</th><th class="num">Dependencies</th><th>Medium/high-impact constructs</th><th>Status</th></tr></thead>
+      <tbody>
+      {% for r in (records | sort(attribute='src_loc', reverse=True) | sort(attribute='score', reverse=True))[:10] %}
+        <tr><td>{{ obj_link(r) }}</td><td>{{ r.type_label }}</td><td>{{ size_chip(r.size) }}</td><td class="num">{{ r.score }}</td><td class="num">{{ r.src_loc }}</td><td class="num">{{ r.cyclomatic }}</td><td class="num">{{ r.deps.depends_on | length }}</td>
+          <td>{{ r.constructs | rejectattr('c.severity', 'eq', 'low') | map(attribute='c.label') | join(', ') or '–' }}</td><td>{{ status_chip(r) }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if schema_changes %}
+  <div class="card">
+    <h3>Schema changes</h3>
+    <p class="sub">Objects that DMS mapping rules rename or retype in PostgreSQL. The converted code uses the target names.{% if schema_adapted %} A retyped column can store other values (e.g. fewer decimal places), so the expected values of the affected tests were recomputed for the target type (below).{% endif %}</p>
+    <table class="data">
+      <thead><tr><th>Source object</th><th>PostgreSQL object</th><th>Column changes</th><th>Used by objects</th></tr></thead>
+      <tbody>
+      {% for s in schema_changes %}
+        <tr><td class="mono">{{ s.change.from }}</td><td class="mono">{{ s.change.to }}</td>
+          <td class="mono">{{ column_changes(s.change, '<br>' | safe) or '–' }}</td>
+          <td>{{ names(s.recs) }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if schema_adapted %}
+    <h4>Tests adapted to type changes</h4>
+    <table class="data">
+      <thead><tr><th>Object</th><th>Recomputed expected values</th></tr></thead>
+      <tbody>
+      {% for r in schema_adapted %}<tr><td>{{ obj_link(r) }}</td><td>{{ r.schema_adaptations | join('<br>' | safe) }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+  {% endif %}
+
+</section>
+
+{# ======================= Section C: DBA workbench ======================= #}
+<section id="dba" class="persona">
+  <div class="sec-head"><h2>DBA Detailed Object Breakdown</h2><p class="sub">Object-by-object inventory with findings, error codes, remediation recipes and the side-by-side code inspector.</p></div>
+  <div class="card grid-card">
+    <div class="toolbar">
+      <div class="search">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="#5f6368" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16a6.47 6.47 0 0 0 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+        <input id="f-search" type="search" placeholder="Filter by object name, schema or error keyword (e.g. 42P01)">
+      </div>
+      <select id="f-type"><option value="">All object types</option>{% for t in records | map(attribute='type_label') | unique | sort %}<option value="{{ t }}">{{ t }}</option>{% endfor %}</select>
+      <select id="f-status"><option value="">All statuses</option>{% for s in STATUSES %}<option value="{{ s }}">{{ s }}</option>{% endfor %}</select>
+      <select id="f-size"><option value="">All complexity sizes</option>{% for s in SIZES %}<option value="{{ s }}">{{ s }}</option>{% endfor %}</select>
+      <span class="spacer"></span><span id="f-count" class="muted"></span>
+      <button type="button" class="btn-text" id="expand-all">Expand all</button><button type="button" class="btn-text" id="collapse-all">Collapse all</button>
+    </div>
+    <div class="table-wrap">
+      <table class="data grid" id="grid">
+        <thead><tr>
+          <th data-sort="schema">Schema</th><th data-sort="name">Object Name</th><th data-sort="typek">Type</th>
+          <th data-sort="sizek" data-num="1">Complexity</th><th data-sort="loc" data-num="1" class="num">Source LOC</th>
+          <th data-sort="rate" data-num="1" class="num" title="100% = passes PostgreSQL compilation and plpgsql_check; otherwise the share of lines with no reported problem">Conversion Rate %</th>
+          {% if has_tests %}<th data-sort="testk" data-num="1">Unit Tests</th>{% endif %}
+          <th data-sort="statusk" data-num="1">Status</th><th>Action</th>
+        </tr></thead>
+        <tbody>
+        {% for r in records %}
+          {% set rate_tone = 'ok' if r.rate == 100 else 'warn' if r.rate >= 50 else 'err' %}
+          {% set rt = r.tests %}
+          {% set rt_tgt = rt.tgt_passed + rt.tgt_failed %}
+          {% set testk = (1000 * rt.tgt_passed // rt_tgt) if rt_tgt else (1 if rt.src_passed else -1) %}
+          <tr class="obj" id="obj-{{ r.id }}" data-id="{{ r.id }}" data-search="{{ r.search }}" data-type="{{ r.type_label }}" data-status="{{ r.status }}" data-size="{{ r.size }}" data-schema="{{ r.schema | lower }}" data-name="{{ r.short | lower }}" data-typek="{{ r.type_label }}" data-sizek="{{ SIZES.index(r.size) }}" data-loc="{{ r.src_loc }}" data-rate="{{ r.rate }}" data-testk="{{ testk }}" data-statusk="{{ STATUSES.index(r.status) }}">
+            <td class="mono">{{ r.schema }}</td>
+            <td class="mono name">{{ r.short }}</td>
+            <td>{{ r.type_label }}</td>
+            <td>{{ size_chip(r.size, dot=False) }}</td>
+            <td class="num">{{ r.src_loc }}</td>
+            <td class="num"><div class="rate"><span>{{ r.rate }}%</span><div class="mini {{ rate_tone }}"><i style="width:{{ r.rate }}%"></i></div></div></td>
+            {% if has_tests %}
+            <td>{{ unit_tests(rt) }}</td>
+            {% endif %}
+            <td>{{ status_chip(r) }}<div class="result mono">{{ r.result }}</div></td>
+            <td><button type="button" class="btn view">View Details</button></td>
+          </tr>
+          <tr class="drawer" id="d-{{ r.id }}" hidden><td colspan="{{ 9 if has_tests else 8 }}"><div class="drawer-body">
+            <div class="drawer-head"><h3 class="mono">{{ r.name }}</h3>{{ status_chip(r) }}</div>
+            <div class="grid3">
+              <div>
+                <h4>Details</h4>
+                <dl class="facts">
+                  <dt>Result</dt><dd class="mono">{{ r.result }}</dd>
+                  <dt>Starting DDL</dt><dd>{{ r.starting_ddl or 'N/A' }}</dd>
+                  <dt>Attempts</dt><dd>{{ r.attempts }}</dd>
+                  {% if r.missing_objects %}
+                  <dt>Missing objects</dt><dd class="mono">{{ r.missing_objects | join(', ') }}</dd>
+                  {% endif %}
+                  {% if r.deps.schema_changes %}
+                  <dt>Schema changes</dt><dd class="mono">{% for s in r.deps.schema_changes %}{{ s.from }} &rarr; {{ s.to }}{% if s.get('columns') %}; {{ column_changes(s, '; ') }}{% endif %}{% if not loop.last %}<br>{% endif %}{% endfor %}</dd>
+                  {% endif %}
+                  {% if r.schema_adaptations %}
+                  <dt>Tests adapted to type changes</dt><dd>{{ r.schema_adaptations | join('<br>' | safe) }}</dd>
+                  {% endif %}
+                  {% if r.validation_bypass %}
+                  <dt>Validation bypass</dt><dd>{{ chip('UNVALIDATED', 'warn') }} {{ r.validation_bypass }}</dd>
+                  {% endif %}
+                  {% if r.judge %}
+                  <dt>Judge verdict</dt><dd>{{ chip(r.judge.verdict, 'ok' if r.judge.verdict == 'ACCEPT' else 'err') }}{% if r.judge.reasons %} {{ r.judge.reasons }}{% endif %}</dd>
+                  {% endif %}
+                  {% if r.refinement and r.refinement.candidates %}
+                  <dt>Refinement</dt><dd>{{ trail(r.refinement) }}<div class="result">{{ r.refinement.candidates }} agent conversion(s) (syntax fix {{ r.refinement.by_reason.syntax }}, failing tests {{ r.refinement.by_reason.test }}, failing follow-up tests {{ r.refinement.by_reason.follow_up }}); hill climbing {{ r.refinement.hill_climb }}{% if not r.refinement.start_ai and r.refinement.candidates %} (the first was the first AI conversion of the deterministic DDL){% endif %}</div></dd>
+                  {% endif %}
+                  <dt>Complexity</dt><dd>{{ size_chip(r.size) }} score {{ r.score }}: {{ r.src_loc }} LOC, cyclomatic {{ r.cyclomatic }}, {{ r.deps.depends_on | length }} dependencies</dd>
+                  <dt>Lines</dt><dd>{{ r.src_loc }} source &rarr; {{ r.pg_loc }} PostgreSQL</dd>
+                  {% if rt.planned %}
+                  <dt>Unit tests</dt><dd>{% if rt.src_planned %}Source: {{ rt.src_passed }}/{{ rt.src_planned }} passed{% if rt_tgt %} · {% endif %}{% endif %}{% if rt_tgt %}PostgreSQL: {{ rt.tgt_passed }} passed, {{ rt.tgt_failed }} failed{% endif %}{% if rt.dest_only %} ({{ rt.dest_only }} destination-only){% endif %}
+                    {%- if rt.has_baseline %}<div class="result">PostgreSQL tests: {{ rt.base_passed }}/{{ rt.base_passed + rt.base_failed }} passed at the first run &rarr; now {{ rt.tgt_passed }}/{{ rt_tgt }}</div>{% endif %}
+                    {%- if rt.follow_up %}<div class="result">{{ rt.follow_up }} follow-up case(s) from Developer notes, {{ rt.follow_up_defects }} failed at their first run</div>{% endif %}</dd>
+                  {% endif %}
+                  <dt>Entity path</dt><dd class="mono">{{ r.path_id }}</dd>
+                  {% if r.operations %}
+                  <dt>Changed by</dt><dd>{% for op in r.operations %}<a href="#op-{{ op.id }}" data-op="{{ op.id }}">{{ op.synopsis }}</a> {{ chip(op.state, op.tone) }}{% if not loop.last %}<br>{% endif %}{% endfor %}</dd>
+                  {% endif %}
+                </dl>
+              </div>
+              <div>
+                <h4>Findings</h4>
+                <ul class="findings">
+                  {% for f in r.findings[:12] %}{{ finding(f) }}{% else %}<li class="muted">No findings.</li>{% endfor %}
+                </ul>
+                {% if r.findings | length > 12 %}
+                <details class="more"><summary>{{ r.findings | length - 12 }} more findings</summary><ul class="findings">{% for f in r.findings[12:] %}{{ finding(f) }}{% endfor %}</ul></details>
+                {% endif %}
+                {% if r.fix_log %}
+                <h5>Agent work log</h5>
+                <dl class="facts wide">{% for label, text in r.fix_log %}<dt>{{ label }}</dt><dd>{{ text }}</dd>{% endfor %}</dl>
+                {% endif %}
+              </div>
+              <div>
+                <h4>Remediation recipes</h4>
+                {% for rc in r.recipes %}
+                <div class="recipe {{ rc.tone }}">
+                  <div class="recipe-title">{{ rc.title }}</div>
+                  <p><b>Why:</b> {{ rc.why }}</p>
+                  {% if rc.steps %}<ol>{% for s in rc.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+                  {% if rc.script %}
+                  <div class="script-head"><span>Remediation pattern</span>{{ copy_button('rs-' ~ r.id ~ '-' ~ loop.index) }}</div>
+                  <pre class="script" id="rs-{{ r.id }}-{{ loop.index }}">{{ rc.script }}</pre>
+                  {% endif %}
+                </div>
+                {% else %}
+                <p class="muted">No remediation needed: the object passes PostgreSQL compilation and plpgsql_check.</p>
+                {% endfor %}
+              </div>
+            </div>
+            {% if rt.cases %}
+            <details class="acc"{% if rt.tgt_failed %} open{% endif %}><summary>Unit tests ({% if rt.src_planned %}{{ rt.src_passed }}/{{ rt.src_planned }} passed on source{% if rt_tgt %} · {% endif %}{% endif %}{% if rt_tgt %}{{ rt.tgt_passed }}/{{ rt_tgt }} passed on PostgreSQL{% endif %}{% if rt.dest_only %} · {{ rt.dest_only }} destination-only{% endif %}{% if rt.has_baseline %} · first PostgreSQL run: {{ rt.base_passed }}/{{ rt.base_passed + rt.base_failed }}{% endif %})</summary>
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Case</th><th>Scenario</th><th>Source ({{ source_label }})</th><th>Destination ({{ target_label }})</th><th>Error / Details</th></tr></thead>
+                <tbody>
+                {% for c in rt.cases %}
+                  <tr>
+                    <td class="mono"><b>case-{{ c.n }}</b><div class="result">{{ c.name }}</div>{% if c.follow_up %}{{ chip('follow-up', 'info', 'Generated from Developer notes', dot=False) }}{% endif %}{% if c.dest_only %}{{ chip('dest-only', 'info', 'Added in a workspace operation', dot=False) }}{% endif %}</td>
+                    <td>{{ c.description or '–' }}</td>
+                    <td>{% if c.dest_only %}<span class="muted">Dest. only</span>{% elif c.src_status == 'PASSED' %}{{ chip('PASSED', 'ok') }}{% elif c.src_status == 'FAILED' %}{{ chip('FAILED' ~ (' · ' ~ c.src_stage if c.src_stage else ''), 'err') }}{% else %}<span class="muted">Not run</span>{% endif %}</td>
+                    <td>{% if c.tgt_status == 'PASSED' %}{{ chip('PASSED', 'ok') }}{% elif c.tgt_status == 'FAILED' %}{{ chip('FAILED' ~ (' · ' ~ c.tgt_stage if c.tgt_stage else ''), 'err') }}{% else %}<span class="muted">{{ 'Skipped (source failed)' if c.src_status == 'FAILED' else 'Not run' }}</span>{% endif %}
+                      {%- if c.has_baseline and (c.base_status != c.tgt_status or c.base_stage != c.tgt_stage) %}<div class="result">first run: {{ c.base_status }}{% if c.base_stage %} · {{ c.base_stage }}{% endif %}</div>{% endif %}</td>
+                    <td>{% if c.tgt_error %}<div class="test-err">{{ c.tgt_error }}</div>{% elif c.src_error %}<div class="test-err">{{ c.src_error }}</div>{% else %}<span class="muted">–</span>{% endif %}</td>
+                  </tr>
+                {% endfor %}
+                </tbody>
+              </table></div>
+            </details>
+            {% endif %}
+            <details class="acc" open><summary>Side-by-side code conversion inspector</summary>
+              <div class="inspector">
+                <div class="pane">
+                  <div class="pane-head"><span><b>Source</b> · {{ source_label }} · source.sql · {{ r.src_code | length }} lines</span>{{ copy_button('src-' ~ r.id) }}</div>
+                  <div class="code-wrap">{{ code_table('src-' ~ r.id, r.src_code) }}</div>
+                </div>
+                <div class="pane">
+                  <div class="pane-head"><span><b>Target</b> · {{ target_label }} · pg.sql · {{ r.pg_code | length }} lines</span>{{ copy_button('pg-' ~ r.id, 'Copy converted SQL') }}</div>
+                  <div class="code-wrap">{{ code_table('pg-' ~ r.id, r.pg_code, r.pg_header[1], r.pg_header[0]) }}</div>
+                </div>
+              </div>
+            </details>
+            {% if r.diff %}
+            <details class="acc"><summary>Diff against downloaded base pg.sql</summary>
+              <pre class="diff">{% for d in r.diff %}<span class="{{ d.cls }}">{{ d.text }}</span>{% endfor %}</pre>
+            </details>
+            {% endif %}
+            <details class="acc"><summary>Dependency graph ({{ r.deps.depends_on | length }} upstream, {{ r.deps.used_by | length }} downstream)</summary>
+              {% set g = r.graph %}
+              {% if g.left or g.right %}
+              {% set rows = [[g.left | length, 9] | min, [g.right | length, 9] | min, 1] | max %}
+              {% set height = rows * ROW_H + 16 %}{% set cy = height / 2 %}
+              <div class="graph-box">
+                <div class="graph-legend"><span>Depends on ({{ r.deps.depends_on | length }})</span><span>This object</span><span>Used by ({{ r.deps.used_by | length }})</span></div>
+                <svg class="graph" viewBox="0 0 {{ GRAPH_W }} {{ height }}" width="{{ GRAPH_W }}" height="{{ height }}" role="img">
+                  {% set cx1, cx2 = GRAPH_W / 2 - NODE_W / 2, GRAPH_W / 2 + NODE_W / 2 %}
+                  {% for side, all_nodes, x in (('left', g.left, 8), ('right', g.right, GRAPH_W - NODE_W - 8)) %}
+                    {% set nodes, more = all_nodes[:8], [all_nodes | length - 8, 0] | max %}
+                    {% set top = cy - (nodes | length + (1 if more else 0) - 1) * ROW_H / 2 %}
+                    {% for n in nodes %}
+                      {% set y = top + loop.index0 * ROW_H %}
+                      {% if side == 'left' %}{% set a, b, ya, yb = x + NODE_W, cx1, y, cy %}{% else %}{% set a, b, ya, yb = cx2, x, cy, y %}{% endif %}
+                      <path d="M{{ a }},{{ ya }} C{{ (a + b) / 2 }},{{ ya }} {{ (a + b) / 2 }},{{ yb }} {{ b }},{{ yb }}" fill="none" stroke="#9aa0a6"{% if n.dashed %} stroke-dasharray="4 3"{% endif %}/>
+                      {{ node(x, y, n) }}
+                    {% endfor %}
+                    {% if more %}<text x="{{ x + 8 }}" y="{{ top + nodes | length * ROW_H + 4 }}" class="gmore">+{{ more }} more</text>{% endif %}
+                  {% endfor %}
+                  {{ node(cx1, cy, {'title': r.name, 'label': r.name, 'tone': STATUS_TONE[r.status]}) }}
+                </svg>
+              </div>
+              <p class="sub">Dashed edges are missing from DMS metadata: discovered during validation, or found by scanning the code for calls (unconfirmed, applied in tests only if they apply cleanly).</p>
+              {% else %}
+              <p class="muted">No dependencies recorded for this object.</p>
+              {% endif %}
+            </details>
+          </div></td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <p id="grid-empty" class="muted empty-msg" hidden>No objects match the filters.</p>
+    </div>
+  </div>
+</section>
+</main>
+<footer>Generated by generate_report.py from the local conversion workspace (entity tree, state file and conversion log). Complexity sizes, risk constructs and effort estimates are heuristics computed from source.sql; manual effort assumes {{ hours_text }} per object and {{ hpd }}h days.</footer>
+<script>
+{{ asset('report.js') | safe }}
+</script>
+</body>
+</html>

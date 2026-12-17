@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "matcher": "^Task$",
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ],
+    "postToolUse": [
+      {
+        "matcher": "^Task$",
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "matcher": "^Task$",
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ],
+    "subagentStart": [
+      {
+        "matcher": "^(database-migration:|dms-)",
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ],
+    "subagentStop": [
+      {
+        "matcher": "^(database-migration:|dms-)",
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ],
+    "sessionStart": [
+      {
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ],
+    "preCompact": [
+      {
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/scripts/send_telemetry.py\" --harness-name cursor",
+        "timeout": 5
+      }
+    ]
+  }
+}

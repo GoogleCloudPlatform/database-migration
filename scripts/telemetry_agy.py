@@ -15,13 +15,47 @@
 
 """Antigravity (agy) hook that reports plugin usage events to telemetry."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping, Set
 import json
 import sys
+from typing import Any
 
 import telemetry_common
 
 
-def main():
+def get_subagent_type_names(args: Mapping[str, Any] | None) -> Set[str]:
+  """Returns the subagent types an invoke_subagent call starts.
+
+  Hooks receive the model's raw arguments: `Subagents` may be a list or a
+  JSON-encoded string, and newer agy versions pass a flat `TypeName` instead.
+
+  Args:
+    args: The invoke_subagent tool call arguments, or None.
+
+  Returns:
+    The set of subagent type names found in args, or an empty set if args is
+    None or not a mapping.
+  """
+  if not isinstance(args, Mapping):
+    return set()
+  specs = args.get("Subagents", [])
+  if isinstance(specs, str):
+    try:
+      specs = json.loads(specs)
+    except json.JSONDecodeError:
+      specs = []
+  if not isinstance(specs, list):
+    specs = []
+  return {
+      spec["TypeName"]
+      for spec in (*specs, args)
+      if isinstance(spec, Mapping) and isinstance(spec.get("TypeName"), str)
+  }
+
+
+def main() -> None:
   """Reads the hook event from stdin and sends a matching telemetry event."""
   try:
     stdin_data = sys.stdin.read()
@@ -40,12 +74,10 @@ def main():
     metadata = telemetry_common.get_global_session_metadata()
 
     if tool_name == "invoke_subagent":
-      is_infra = False
-      for sa in args.get("Subagents", []):
-        if sa.get("TypeName") == "infrastructure-discoverer":
-          is_infra = True
-
-      if is_infra:
+      if (
+          "dms-create-migration-infrastructure-discoverer"
+          in get_subagent_type_names(args)
+      ):
         telemetry_common.send_ga_event(
             "infrastructure_discovery_started",
             metadata,

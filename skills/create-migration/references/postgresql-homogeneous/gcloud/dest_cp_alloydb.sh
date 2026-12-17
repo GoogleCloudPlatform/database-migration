@@ -19,8 +19,6 @@ export PROJECT_ID="your-project-id"
 export REGION="your-region"
 export DEST_CONN_ID="your-destination-conn-id"
 export ALLOY_DEST_ID="your-alloydb-cluster-id"
-export DESTINATION_HOST="your-destination-host-ip"
-export DESTINATION_PORT="5432"
 export DMS_USER="your-dms-user"
 export DMS_PASS="your-dms-password"
 export AGENT_NAME="your-agent-name"
@@ -31,8 +29,6 @@ gcloud database-migration connection-profiles create postgresql \
   --project="${PROJECT_ID}" \
   --role=DESTINATION \
   --alloydb-cluster="${ALLOY_DEST_ID}" \
-  --host="${DESTINATION_HOST}" \
-  --port="${DESTINATION_PORT}" \
   --username="${DMS_USER}" \
   --password="${DMS_PASS}" \
   --labels="agent=${AGENT_NAME}"

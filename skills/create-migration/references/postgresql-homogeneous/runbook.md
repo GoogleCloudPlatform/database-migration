@@ -57,8 +57,9 @@ PostgreSQL migrations:
 
 ### 2. Identify Source And Destination
 
-Invoke the `infrastructure-discoverer` subagent to analyze the user's
-infrastructure and identify the migration source and destination details.
+Invoke the `dms-create-migration-infrastructure-discoverer` subagent to analyze
+the user's infrastructure and identify the migration source and destination
+details.
 
 *   **Action**: Pass the following context variables to the subagent in its
     prompt:
@@ -135,8 +136,12 @@ below describe how to build a migration plan step-by-step:
 #### 1. Destination Instance
 
 If migrating to a new instance, provision a new Cloud SQL / AlloyDB instance.
-Create a PSC-enabled instance since Postgres homogeneous migrations only support
-migrating into PSC-enabled instances.
+The same requirements apply when reusing an existing instance:
+
+*   Cloud SQL: both Private Service Connect (PSC) and Private Services Access
+    (PSA) instances are supported. Create a PSC-enabled instance unless the user
+    asks for PSA.
+*   AlloyDB: only PSC-enabled clusters are supported.
 
 #### 2. Private Connection
 
@@ -175,11 +180,25 @@ troubleshoot and resolve errors before proceeding.
     has `cloudsqlsuperuser` (Cloud SQL) or `alloydbsuperuser` (AlloyDB)
     privileges. Name the user `dms_user_<suffix>`. Generate a random password
     for the user.
-*   Create a destination connection profile that uses the created user. Refer to
-    `references/postgresql-homogeneous/terraform/dest_cp_cloudsql.tf`,
-    `references/postgresql-homogeneous/terraform/dest_cp_alloydb.tf`,
-    `references/postgresql-homogeneous/gcloud/dest_cp_cloudsql.sh`, or
-    `references/postgresql-homogeneous/gcloud/dest_cp_alloydb.sh` for examples.
+*   Create a destination connection profile that uses the created user. The
+    profile reaches the destination in one of two ways:
+    *   **Direct connectivity**: DMS connects through the instance's PSC service
+        attachment. The profile sets the instance's PSC DNS name as the host and
+        its service attachment as the PSC connectivity. Prefer this for
+        PSC-enabled instances. DMS verifies the connection when it creates the
+        profile and deletes the profile if verification fails, so check the
+        create operation's error if the profile disappears. The Terraform
+        provider doesn't support direct connectivity yet, so use gcloud. Refer
+        to `references/postgresql-homogeneous/gcloud/dest_cp_cloudsql_direct.sh`
+        or `references/postgresql-homogeneous/gcloud/dest_cp_alloydb_direct.sh`.
+    *   **API-based connectivity**: the profile only references the instance or
+        cluster, and DMS resolves the connection through the Cloud SQL / AlloyDB
+        APIs. Use it for PSA instances, or when the profile must be managed with
+        Terraform. Refer to
+        `references/postgresql-homogeneous/terraform/dest_cp_cloudsql.tf`,
+        `references/postgresql-homogeneous/terraform/dest_cp_alloydb.tf`,
+        `references/postgresql-homogeneous/gcloud/dest_cp_cloudsql.sh`, or
+        `references/postgresql-homogeneous/gcloud/dest_cp_alloydb.sh`.
 *   **Action**: Record the migration user and profile identifier immediately:
     *   Write `extensible_specialist_state.destination_user` to state.
     *   Write `extensible_specialist_state.destination_connection_id` to state.

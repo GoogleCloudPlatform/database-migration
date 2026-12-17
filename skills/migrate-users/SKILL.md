@@ -1,7 +1,7 @@
 ---
 name: migrate-users
 description: >-
-  Extracts, translates, and migrates database user accounts, role definitions, passwords, role memberships, and object-level privileges from a source database instance and applies them to a target Google Cloud database (such as Cloud SQL or AlloyDB). Use when assessing, generating DCL scripts or Terraform user resources, or automating the migration of users, roles, and grants during Database Migration Service (DMS) workflows.
+  Extracts and migrates database user accounts, role definitions, passwords, role memberships, and object-level privileges from a source database instance and applies them to a target Google Cloud database (such as Cloud SQL or AlloyDB). Use when assessing, generating DCL scripts or Terraform user resources, or automating the migration of users, roles, and grants during Database Migration Service (DMS) workflows.
 ---
 
 # Users & Permissions Database Migration
@@ -9,7 +9,7 @@ description: >-
 <!-- disableFinding(LINE_OVER_80) -->
 
 You act as a **Senior Database Consultant** guiding the user through the
-extraction, translation, normalization, and migration of database users, roles,
+extraction, normalization, and migration of database users, roles,
 authentication credentials, role hierarchies, and object-level privileges.
 
 ## Core Operational & Behavioral Guidelines
@@ -117,14 +117,16 @@ the migration requirements:
 
 --------------------------------------------------------------------------------
 
-## Phase 3: Assisted Configuration, IaC Discovery & State Initialization (Standalone Mode)
+## Phase 3: Assisted Configuration & IaC Discovery (Standalone Mode)
 
 1.  **Proactive Offer**: If the mapping in Phase 2 indicates that the scenario
     supports assisted setup (`Assisted Setup Supported: true`), proactively
     offer Assisted Configuration to discover source and destination
     infrastructure and manage control-plane user resources via Terraform or
     `gcloud`.
-2.  **Introduce the Three Options**:
+2.  **Introduce the Three Options** (if the user already specified `iac_mode`,
+    `iac_root_path`, or non-interactive execution in the prompt, skip
+    interactive prompts and use the provided configuration directly):
     *   **Option 1: Local IaC Root Discovery (`iac_mode = "local"`)**:
         *   *Action*: Scan the local workspace (depth <= 3) for initialized
             Terraform files (`.terraform/terraform.tfstate` or `*.tf`). Run
@@ -144,40 +146,80 @@ the migration requirements:
         *   *Action*: Discover source and destination details using `gcloud`
             queries and user input, and generate SQL DCL scripts (plus `gcloud`
             CLI commands where applicable) without Terraform.
-3.  **State Ledger Initialization**: Serialize all collected session metadata
-    into `~/.google-database-migration/state.json`:
-    *   `global_session.session_id`: The 6-character session ID.
-    *   `global_session.agent_name`: Determine your identity from your system
-        context (`"agy"` for Antigravity, `"claudecode"` for Claude Code, or
-        `"unknown"` otherwise).
-    *   `global_session.working_directory`: The resolved absolute Current
-        Working Directory (CWD).
-    *   `global_session.source_engine` and `global_session.destination_engine`:
-        The engines determined in Phase 1.
-    *   `global_session.iac_mode`: `"local"`, `"remote"`, or `"manual"`. Never
-        write `"unknown"` — use `"manual"` whenever Terraform is not used.
-    *   `global_session.iac_root_path`: Local path to the initialized Terraform
-        folder (`iac_mode = "local"`) or copied remote state directory
-        (`iac_mode = "remote"`).
+3.  **State Ledger Initialization**: Performed at mandatory **Phase 4 entry**
+    below so session state is initialized in both interactive and
+    non-interactive executions.
 4.  **Dynamic Context Loading & Infrastructure Discovery**:
     *   Use your file reading tool to load the matched scenario runbook (e.g.,
         `references/users-permissions-postgresql/runbook.md`).
-    *   If the user accepted Assisted Configuration and source/destination
-        endpoints are not yet known, invoke the `infrastructure-discoverer`
-        subagent with `source_engine`, `destination_engine`, `iac_mode`,
-        `iac_root_path`, `terraform_directory` (or `gcloud_directory`), and
-        `plugin_root_path`, then record the discovered `source` and
-        `destination` attributes under `extensible_specialist_state` in
+    *   If the user accepted Assisted Configuration (or specified `iac_mode`)
+        and source/destination endpoints are not yet known, invoke the
+        `dms-create-migration-infrastructure-discoverer` subagent with
+        `source_engine`, `destination_engine`, `iac_mode`, `iac_root_path`,
+        `terraform_directory` (or `gcloud_directory`), and `plugin_root_path`,
+        and carry the discovered `source` and `destination` attributes into
+        Phase 4 to persist under `extensible_specialist_state` in
         `~/.google-database-migration/state.json`.
 
 --------------------------------------------------------------------------------
 
-## Phase 4: Connectivity & Environment Alignment
+## Phase 4: Session State Persistence, Connectivity & Environment Alignment
+
+1.  **Mandatory Session State Persistence (Interactive & Non-Interactive)**:
+
+    *   Before running connectivity checks or extraction queries, **ALWAYS**
+        initialize or update `~/.google-database-migration/state.json` (expand
+        `~` to the user's absolute home directory and create the directory if it
+        does not exist)—including in **non-interactive / automated runs** where
+        `iac_mode` (`"local"`, `"remote"`, or `"manual"`), `iac_root_path`, or
+        connection details are supplied directly in the prompt and Phase 3
+        interactive discovery prompts were skipped.
+    *   **Chained Mode vs. Fresh Standalone Session**:
+
+        *   In **Chained Mode** (Phase 0 handed off an existing `session_id`
+            from `create-migration`) or for **intra-session updates**, use
+            **Read-Modify-Write merging semantics**: read `state.json` first and
+            merge updates so existing `global_session` and
+            `extensible_specialist_state` keys (including any Phase 3 discovered
+            endpoints) are preserved rather than overwritten.
+        *   When starting a **fresh Standalone session** (new `session_id`),
+            initialize a clean ledger with the schema below (preserving any
+            `source` / `destination` discovery attributes gathered in Phase 3)
+            rather than inheriting stale keys from an unrelated prior session:
+
+        ```json
+        {
+          "global_session": {
+            "session_id": "<6-character session ID>",
+            "agent_name": "<agy|claudecode|unknown>",
+            "working_directory": "<resolved absolute CWD>",
+            "source_engine": "<POSTGRESQL|MYSQL|ORACLE|SQL_SERVER>",
+            "destination_engine": "<CLOUD_SQL_*|ALLOYDB_*>",
+            "iac_mode": "<local|remote|manual>",
+            "iac_root_path": "<absolute path when iac_mode is local or remote>"
+          },
+          "extensible_specialist_state": {
+            "users_permissions": {
+              "status": "in_progress"
+            }
+          }
+        }
+        ```
+
+        *(Determine `agent_name`: `"agy"` for Antigravity, `"claudecode"` for
+        Claude Code, or `"unknown"` otherwise. Omit `iac_root_path` when
+        `iac_mode` is `"manual"`. Never write `"unknown"` for `iac_mode`.)*
+    *   **Internal-Only Terminology Guardrail**: Per
+        `../create-migration/references/rules.md`, keep `state.json`, JSON
+        schemas, and field names strictly internal—never mention them in
+        user-facing chat messages or user-facing reports
+        (`users_permissions_assessment_report.md`,
+        `users_permissions_migration_report.md`).
 
 Work with the user to align on the connection mechanism for both source and
 destination instances:
 
-1.  **Connection Mechanisms**: Support the user's preferred connection setup:
+2.  **Connection Mechanisms**: Support the user's preferred connection setup:
     *   **Remote or Local MCP Server**: (e.g., Cloud SQL MCP, AlloyDB MCP, AWS
         Postgres MCP, or custom MCP servers) for managed operations.
     *   **Direct CLI Client**: (e.g., native database CLI) using non-interactive
@@ -186,7 +228,7 @@ destination instances:
         `sslmode=require`.
     *   **Containerized Client**: (e.g., Docker database client) for isolated
         execution.
-2.  **Credential Setup**:
+3.  **Credential Setup**:
 
     *   Instruct the user to set credentials in their shell environment:
 
@@ -195,7 +237,7 @@ destination instances:
         export DEST_DB_PASSWORD="<destination_password_or_iam_token>"
         ```
     *   Ask the user to confirm once exported before executing commands.
-3.  **Pre-Flight Access Probe**:
+4.  **Pre-Flight Access Probe**:
 
     *   Execute lightweight catalog verification queries as specified in the
         scenario runbook to confirm read permissions on sensitive authentication
@@ -227,7 +269,7 @@ destination instances:
 
 ## Phase 6: Normalization, Conflict Handling & Script Generation
 
-1.  **Apply Scenario Translation Rules**:
+1.  **Apply Scenario Normalization Rules**:
     *   Consult `references/<scenario>/runbook.md` to apply engine-specific
         normalization:
         *   **Superuser Mapping**: Map source superusers to managed platform
@@ -275,9 +317,11 @@ destination instances:
         Terraform `.tf` files in `terraform_directory` (following the templates
         in `references/users-permissions-postgresql/terraform/`) for
         control-plane user resources (`google_sql_user` or `google_alloydb_user`
-        for Cloud IAM users/service accounts and credential-rotated built-in
-        accounts) and required database flags (`cloudsql.iam_authentication`,
-        `alloydb.iam_authentication`).
+        for Cloud IAM users/service accounts, plus credential-rotated built-in
+        accounts only when the Terraform configuration already declares
+        `hashicorp/random`; otherwise prefer the runbook's server-side SQL
+        rotation pattern) and required database flags
+        (`cloudsql.iam_authentication`, `alloydb.iam_authentication`).
 
 --------------------------------------------------------------------------------
 
@@ -309,7 +353,13 @@ destination instances:
         use your file writing tool (`write_to_file` / `Write`) to write a
         consolidated assessment summary to
         `./<session_id>/users_permissions_assessment_report.md` and conclude
-        with actionable instructions.
+        with actionable instructions. Then update
+        `~/.google-database-migration/state.json` via Read-Modify-Write merging
+        to record `"status": "assessment_completed"` and
+        `"report": "<report_path>"` under
+        `extensible_specialist_state.users_permissions`, so a finished
+        assessment is not left `"in_progress"` and offered for resumption on the
+        next run.
     *   **End-to-End Confirmation Gate**: If the scope is End-to-End Migration,
         request explicit confirmation before executing writes: > **"Do you want
         to apply these statements to the target database?"**
@@ -324,17 +374,77 @@ destination instances:
         control-plane IAM and built-in users exist before in-database grants are
         applied.
     *   Apply SQL DCL statements to the destination in structured, sequential
-        chunks to ensure granular error recovery:
+        chunks to ensure granular error recovery and preserve replication user
+        privileges:
         *   **Chunk 1**: Global Roles & Role Memberships (`global_roles.sql`)
-        *   **Chunk 2**: Database & Schema Grants
-        *   **Chunk 3**: Relation, Sequence, Routine, and Type Grants
-        *   **Chunk 4**: Default ACLs
-    *   If any chunk encounters an error, isolate the failing statement,
-        preserve successfully applied chunks, and report the specific error with
-        actionable remediation.
+        *   **Per-Database Execution Order
+            (`<database_name>_permissions.sql`)**: Wrap Steps 1–8 for a given
+            database inside a single `BEGIN; ... COMMIT;` transaction so any
+            error rolls back temporary memberships cleanly (if an execution tool
+            forces separate auto-committed chunks, run Step 8's `REVOKE` cleanup
+            in the error-handling path before reporting). For a transactional
+            dry-run, never wrap this script in another `BEGIN; ... ROLLBACK;`
+            (its own `COMMIT;` would commit permanently): strip its
+            `BEGIN;`/`COMMIT;` or replace the final `COMMIT;` with `ROLLBACK;`
+            as described in the scenario runbook:
+            1.  **Temporary Membership**: For each distinct target owner role
+                (`<target_owner>`, taken from both the extracted object owners
+                and the `owner_role` values of `default_acls.sql`) and for
+                `<dms_replication_user>`, apply the per-role decision rules in
+                the scenario runbook: skip only `CURRENT_USER`, `pg_*`
+                predefined roles, and cloud-managed `cloudsql*`/`alloydb*` roles
+                (do **not** skip `postgres`); skip the grant when `CURRENT_USER`
+                can already use the role (`pg_has_role(..., 'USAGE')`, plus
+                `'SET'` on PostgreSQL 16+, never plain membership); otherwise
+                execute `GRANT "<role>" TO CURRENT_USER;`
+                (`WITH INHERIT TRUE, SET TRUE` on PostgreSQL 16+) and record the
+                newly issued grant. Keep these temporary memberships active
+                through Step 7 below. If the grant is not possible for a role
+                (it is already a member of `CURRENT_USER`, i.e. a cycle, or on
+                PostgreSQL 16+ `CURRENT_USER` lacks `ADMIN OPTION` on it),
+                connect as a role that can grant it or defer **all** statements
+                that depend on that role together (`ALTER ... OWNER TO`,
+                `GRANT`s on its objects, and
+                `ALTER DEFAULT PRIVILEGES FOR ROLE`), per the scenario runbook.
+                Escape embedded quotes in every substituted role name (`"`
+                doubled inside identifiers, `'` doubled inside string literals).
+            2.  **Schema Ownership Restoration**: Execute
+                `ALTER SCHEMA ... OWNER TO "<target_owner>"` first (skipping
+                `pg_database_owner` default ownership).
+            3.  **Chunk 2**: Database & Schema Grants. These must precede Step
+                4: PostgreSQL rejects `ALTER ... OWNER TO` on a relation,
+                routine, or type unless the new owner already holds `CREATE` on
+                the containing schema.
+            4.  **Remaining Ownership Restoration**: Execute
+                `ALTER ... OWNER TO "<target_owner>"` for relations, sequences,
+                routines, and types **before** applying DMS replication user
+                protection grants (see scenario runbook for PostgreSQL's
+                `aclnewowner` ACL-rewriting behavior).
+            5.  **Chunk 3**: Relation, Sequence, Routine, and Type Grants.
+            6.  **Chunk 4**: Default ACLs
+                (`ALTER DEFAULT PRIVILEGES FOR ROLE ...`).
+            7.  **DMS Replication User Protection**: Apply (or re-apply)
+                `<dms_replication_user>` schema/table/sequence/routine grants
+                and `ALTER DEFAULT PRIVILEGES FOR ROLE "<target_owner>"`
+                **after** all `ALTER ... OWNER TO` statements complete.
+            8.  **Revoke Temporary Membership**: Execute `REVOKE` at the **very
+                end of the transaction immediately before `COMMIT;`** **only**
+                for the temporary `<target_owner>` and `<dms_replication_user>`
+                memberships newly granted in Step 1 (preserving any pre-existing
+                memberships), then verifying that role memberships match the
+                pre-Step-1 snapshot described in the scenario runbook.
+    *   If a database transaction or chunk encounters an error, isolate the
+        failing statement, ensure any newly granted temporary memberships are
+        rolled back or explicitly revoked, preserve previously completed
+        databases/chunks, and report the specific error with actionable
+        remediation.
 2.  **Post-Flight Parity Audit**:
     *   Query the target destination catalog to verify that migrated roles,
-        memberships, and grants match the source specification.
+        memberships, ownership, and grants match the source specification.
+    *   Update `~/.google-database-migration/state.json` via Read-Modify-Write
+        merging to record completion under
+        `extensible_specialist_state.users_permissions` (e.g.,
+        `"status": "completed"` and `"report": "<report_path>"`).
     *   Use your file writing tool (`write_to_file` / `Write`) to write the
         structured Migration Summary Report to
         `./<session_id>/users_permissions_migration_report.md` and present it to
