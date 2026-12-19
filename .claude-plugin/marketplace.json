@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "database-migration",
-      "description": "Plan, configure, convert and troubleshoot database migrations via Google Cloud Database Migration Service (DMS).",
+      "description": "Plan, configure, convert databases and applications, and troubleshoot database migrations via Google Cloud Database Migration Service (DMS).",
       "source": "./"
     }
   ]

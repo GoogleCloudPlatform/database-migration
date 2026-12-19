@@ -1,7 +1,7 @@
 {
   "name": "database-migration",
-  "description": "Plan, configure, convert and troubleshoot database migrations via Google Cloud Database Migration Service (DMS).",
-  "version": "2.0.0",
+  "description": "Plan, configure, convert databases and applications, and troubleshoot database migrations via Google Cloud Database Migration Service (DMS).",
+  "version": "2.1.0",
   "license": "Apache-2.0",
   "homepage": "https://cloud.google.com/database-migration",
   "author": {

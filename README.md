@@ -15,31 +15,33 @@
 
 The **Google Cloud Database Migration Plugin** is a unified, end-to-end agentic
 plugin that streamlines both **homogeneous (lift-and-shift)** and
-**heterogeneous (schema and database-resident code)** database migrations using
-Google Cloud Database Migration Service (DMS).
+**heterogeneous (schema, database-resident code, and application code)**
+database migrations using Google Cloud Database Migration Service (DMS).
 
 The plugin leverages tools available on your local machine alongside Cloud DMS
 and Gemini to discover infrastructure, initialize conversion workspaces,
-validate and fix database-resident code.
+validate and fix database-resident code, and convert application code to work
+with PostgreSQL.
 
 ### Plugin Skills Matrix
 
 Select the skill corresponding to your migration journey to jump directly to its
 specific documentation:
 
-Skill / Command                      | Use Case                                                                                                                                               | Source                                             | Docs
-:----------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------- | :---
-**`create-migration`**               | **Homogeneous** - Plans and sets up a DMS migration from your source database to Google Cloud                                                          | PostgreSQL                                         | [Docs](docs/create-migration.md)
-**`migrate-users`**                  | **Homogeneous** - Migrates PostgreSQL users, roles, password hashes and permissions to Cloud SQL or AlloyDB for PostgreSQL                             | PostgreSQL                                         | [Docs](docs/migrate-users.md)
-**`initialize-database-conversion`** | **Heterogeneous** - Initializes and converts a DMS Conversion Workspace from Oracle or SQL Server                                                      | Oracle, Microsoft SQL Server                       | [Docs](docs/initialize-database-conversion.md)
-**`convert-database`**               | **Heterogeneous** - Agentic workflow that validates and fixes converted database schema and resident code produced by a Cloud DMS Conversion Workspace | Oracle, Microsoft SQL Server *(via DMS Workspace)* | [Docs](docs/convert-database.md)
+Skill / Command                      | Use Case                                                                                                                                                   | Source                                             | Docs
+:----------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------- | :---
+**`create-migration`**               | **Homogeneous** - Plans and sets up a DMS migration from your source database to Google Cloud                                                              | PostgreSQL                                         | [Docs](docs/create-migration.md)
+**`migrate-users`**                  | **Homogeneous** - Migrates PostgreSQL users, roles, password hashes and permissions to Cloud SQL or AlloyDB for PostgreSQL                                 | PostgreSQL                                         | [Docs](docs/migrate-users.md)
+**`initialize-database-conversion`** | **Heterogeneous** - Initializes and converts a DMS Conversion Workspace from Oracle or SQL Server                                                          | Oracle, Microsoft SQL Server                       | [Docs](docs/initialize-database-conversion.md)
+**`convert-database`**               | **Heterogeneous** - Agentic workflow that validates and fixes converted database schema and resident code produced by a Cloud DMS Conversion Workspace     | Oracle, Microsoft SQL Server *(via DMS Workspace)* | [Docs](docs/convert-database.md)
+**`convert-app`**                    | **Heterogeneous** - Test-driven agentic workflow that converts applications and services from working with SQL Server or Oracle to working with PostgreSQL | Oracle, Microsoft SQL Server                       | [Docs](docs/convert-app.md)
 
 ### Plugin Installation
 
 Install the unified `database-migration` plugin in your AI coding CLI or IDE.
 *(Note: Each skill has its own local tooling prerequisites-such as `gcloud`,
-`terraform`, Python packages, OS keyring credentials, Docker/Podman, or MCP
-servers-documented inside its respective documentation section mentioned
+`terraform`, `git`, Python packages, OS keyring credentials, Docker/Podman, or
+MCP servers-documented inside its respective documentation section mentioned
 above.)*
 
 #### Option 1: Antigravity CLI (agy)
